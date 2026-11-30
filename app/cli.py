@@ -1483,6 +1483,11 @@ def _handle_context_command(session: AgentSession, line: str) -> str:
         )
         if compacted:
             return "已手动压缩当前会话的可压缩历史。"
+        if getattr(session.llm, "provider", None) == "openai_chatgpt":
+            reason = (ctx.retry_status(ctx.estimate(
+                session.messages, system=session.system_prompt, tools=session.tools.schemas() or None,
+            )).get("reason"))
+            return "未执行 Responses 原生压缩：" + (reason or "没有可压缩的历史。")
         return "未压缩(没有可安全压缩的历史,或摘要生成失败)。"
 
     if sub == "summary":

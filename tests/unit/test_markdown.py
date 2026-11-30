@@ -106,6 +106,28 @@ def test_table_rows_do_not_leave_blank_lines_while_buffering():
     assert "\n\n\n" not in out
 
 
+def test_long_table_cells_wrap_without_breaking_borders_or_style():
+    description = "录像完成后登记待报目录。" * 5
+    identifier = "refreshHourlyManifests()" * 2
+    source = f"| 场景 | 处理 |\n| --- | --- |\n| 联网 | **{description}** `{identifier}` |"
+    out = render(source, width=36)
+    assert len({display_width(line) for line in out.splitlines()}) == 1
+    assert display_width(out.splitlines()[0]) < 36
+    visible = strip_ansi(out).splitlines()
+    values = "".join(line.split("│")[2].strip() for line in visible[3:-1])
+    assert values == description + identifier
+    code_lines = [line for line in out.splitlines() if any(ch in strip_ansi(line) for ch in "refreshHourly")]
+    assert len(code_lines) > 1 and all(md.CYAN in line for line in code_lines)
+    assert strip_ansi(stream(source, width=36, chunk=3)) == strip_ansi(out)
+
+
+def test_narrow_table_falls_back_to_wrapped_labelled_rows():
+    out = plain("| 甲 | 乙 | 丙 |\n| --- | --- | --- |\n| 一 | 二 | 三 |", width=9)
+    assert "┌" not in out
+    assert out.splitlines() == ["甲: 一", "乙: 二", "丙: 三"]
+    assert all(display_width(line) <= 9 for line in out.splitlines())
+
+
 # ── 流式 ─────────────────────────────────────────────────────────────────────
 DOC = """# 标题
 

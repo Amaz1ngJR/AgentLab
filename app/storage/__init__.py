@@ -224,6 +224,14 @@ def _sanitize_message_for_storage(message: dict[str, Any]) -> dict[str, Any]:
     return sanitize(message)
 
 
+def _safe_message_for_storage(message: dict[str, Any]) -> dict[str, Any]:
+    safe = _sanitize_message_for_storage(redact_value(message))
+    if message.get("type") in {"reasoning", "compaction"} and isinstance(message.get("encrypted_content"), str):
+        # Provider ciphertext must be replayed byte-for-byte; it is not display text.
+        safe["encrypted_content"] = message["encrypted_content"]
+    return safe
+
+
 class Storage:
     """SQLite 存储接口。每次操作自动提交。"""
 
@@ -426,7 +434,7 @@ class Storage:
             for m in messages:
                 # 先逐字段脱敏再序列化。对已经 JSON 转义的整串做正则替换会
                 # 吞掉 \" 等转义边界，造成下次恢复时 json.loads 失败。
-                safe_message = _sanitize_message_for_storage(redact_value(m))
+                safe_message = _safe_message_for_storage(m)
                 content = json.dumps(safe_message, ensure_ascii=False)
                 con.execute(
                     "INSERT INTO messages(session_id,role,content,created_at) VALUES(?,?,?,?)",
@@ -772,7 +780,7 @@ class Storage:
             )
             summary_id = cur.lastrowid
             if record.get("source_messages"):
-                source = [_sanitize_message_for_storage(redact_value(m)) for m in record["source_messages"]]
+                source = [_safe_message_for_storage(m) for m in record["source_messages"]]
                 con.execute("INSERT INTO context_compaction_sources VALUES (?, ?)",
                             (summary_id, json.dumps(source, ensure_ascii=False)))
             return summary_id

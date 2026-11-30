@@ -18,6 +18,7 @@ from app.agent.tasks import TaskStore
 from app.util.subscribers import SubscriberList
 from app.attachments import ImageAttachment, build_user_content
 from app.models.protocol import ToolResult
+from app.models.codex_turn import codex_turn
 from app.models.router import ModelRouter, call_create_message
 from app.tools.registry import ToolRegistry, delegated_manager
 
@@ -552,6 +553,7 @@ class AgentSession:
         """返回最近一次选定模式。"""
         return self._last_mode
 
+    @codex_turn
     def chat(
         self,
         user_input: str,
@@ -907,6 +909,12 @@ class AgentSession:
                     manager.charge_parent_round()
                 tools = self._tools_for_task(tool_context, mode="direct")
                 if not isolated and self.context_manager is not None:
+                    if (projected_history is not None and getattr(request_llm, "provider", None) == "openai_chatgpt"
+                            and self.context_manager.budget.status_for(self.context_manager.estimate(
+                                messages, system=self.system_prompt, tools=tools,
+                            )) == "compact"):
+                        # The temporary read-only projection must not hide a real OAuth compaction boundary.
+                        projected_history = None
                     compacted = False
                     if (verification_rounds >= 2 and consecutive_low_cache >= 2
                             and not verification_compaction_checked and not steering):

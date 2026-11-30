@@ -15,6 +15,7 @@ from app.models.openai_adapter import (
 from app.models.protocol import ModelResponse, ToolCall
 from app.models.provider_retry import _retry_after, _status_code, classify_provider_error
 from app.models.cache_usage import cache_usage
+from app.models.codex_turn import TURN_STATE_HEADER, current_codex_turn
 from app.models.request_audit import ResponsesRequestPrefix, emit_request_event, start_request
 from app.models.token_progress import StreamingTokenProgress
 from app.models.context_window import positive_int
@@ -70,6 +71,7 @@ class ChatGPTAdapter:
         self._websocket_fallback_reason = None
         self._session_bound = False
         self._responses_cache_key = None
+        self._websocket_scoped_turn = None
         self._rejected_reasoning_ids: set[str] = set()
         self._save_rejected_reasoning = None
 
@@ -81,6 +83,7 @@ class ChatGPTAdapter:
             self._session_bound = True
             if key != self._responses_cache_key:
                 self._websocket.close()
+                self._clear_turn_state()
                 self._websocket_unavailable = False
                 self._websocket_fallback_reason = None
                 self._responses_cache_key = key
@@ -107,6 +110,7 @@ class ChatGPTAdapter:
             if self._sdk is None or self._sdk.api_key != token:
                 if self._sdk is not None:
                     self._websocket.close()
+                    self._clear_turn_state()
                     self._sdk.close()
                 self._sdk = OpenAI(api_key=token, base_url=RESOURCE, organization="", project="",
                                    timeout=self._cfg.timeout_seconds, max_retries=0)
@@ -127,9 +131,53 @@ class ChatGPTAdapter:
             try:
                 self._websocket.close()
             finally:
+                self._clear_turn_state()
                 if self._sdk is not None:
                     self._sdk.close()
                     self._sdk = None
+
+    def _clear_turn_state(self):
+        turn = current_codex_turn()
+        if turn is not None:
+            turn[1].pop(self, None)
+        self._websocket_scoped_turn = None
+
+    def _turn_routing_headers(self):
+        turn = current_codex_turn()
+        token = turn[1].get(self) if turn is not None else None
+        return {TURN_STATE_HEADER: token} if token else {}
+
+    def _accept_turn_headers(self, headers, audit):
+        turn = current_codex_turn()
+        if turn is None:
+            return False
+        # WebSocket headers can have repeated fields, whose mapping lookups raise.
+        items = (getattr(headers, "raw_items", None) or getattr(headers, "multi_items", None)
+                 or getattr(headers, "items", None))
+        if not callable(items):
+            return False
+        values = {value for key, value in items()
+                  if isinstance(key, str) and key.lower() == TURN_STATE_HEADER
+                  and isinstance(value, str) and value.strip()}
+        if len(values) != 1:
+            return False
+        turn[1].setdefault(self, values.pop())
+        if audit is not None:
+            audit["turn_state_received"] = True
+        return True
+
+    def _conversation_headers(self):
+        key = self._responses_cache_key
+        return {"session-id": key, "thread-id": key} if key else {}
+
+    @contextmanager
+    def _native_compaction_request(self, audit):
+        with self._transport_lock:
+            client = self._client()
+            if audit is not None:
+                audit.update(transport="http", turn_state_sent=bool(self._turn_routing_headers()),
+                             turn_state_received=False)
+            yield client, {**self._conversation_headers(), **self._turn_routing_headers()}
 
     @contextmanager
     def _stream(self, params, cancel, audit):
@@ -139,23 +187,39 @@ class ChatGPTAdapter:
             client = self._client()
             if not self._session_bound:
                 resources.callback(self.close)
-            routing_headers = {}
+            routing_headers = {**self._conversation_headers(), **self._turn_routing_headers()}
             if self._responses_cache_key:
-                # AgentLab uses one stable conversation ID for both Codex headers.
-                key = self._responses_cache_key
-                routing_headers = {"session-id": key, "thread-id": key}
-                params = {**params, "prompt_cache_key": key}
+                params = {**params, "prompt_cache_key": self._responses_cache_key}
+            if audit is not None:
+                _, digest = self._request_prefix.fixed_prefix(params)
+                audit.update(send_fixed_prefix_sha256=digest, turn_state_sent=False,
+                             turn_state_received=False, request_submitted=False)
             if self._session_bound and self._cfg.chatgpt_websocket and not self._websocket_unavailable:
                 if audit is not None:
                     audit["transport"] = "websocket"
                 try:
-                    self._websocket.open(client, min(10, self._cfg.timeout_seconds), extra_headers=routing_headers)
+                    turn = current_codex_turn()
+                    turn_id = turn[0] if turn is not None else None
+                    has_affinity = TURN_STATE_HEADER in routing_headers
+                    if (self._websocket_scoped_turn is not turn_id
+                            and (self._websocket_scoped_turn is not None or has_affinity)):
+                        self._websocket.close()
+                        self._websocket_scoped_turn = None
+                    opened = self._websocket.open(
+                        client, min(10, self._cfg.timeout_seconds), extra_headers=routing_headers,
+                    )
                 except Exception as exc:
                     if cancel is not None:
                         cancel.raise_if_cancelled()
                     status = _status_code(exc)
                     missing_support = isinstance(exc, ImportError) or isinstance(exc.__cause__, ImportError)
-                    if status != 426 and not missing_support:
+                    invalid_handshake = False
+                    if not missing_support:
+                        from websockets.exceptions import InvalidHandshake
+                        invalid_handshake = status is None and isinstance(exc, InvalidHandshake)
+                    if audit is not None:
+                        audit.update(websocket_failure_phase="handshake", websocket_exception_type=type(exc).__name__)
+                    if status != 426 and not missing_support and not invalid_handshake:
                         decision = classify_provider_error(exc)
                         error = ChatGPTError(
                             "websocket_handshake_failed" if status not in {401, 403} else "admission_denied",
@@ -166,11 +230,20 @@ class ChatGPTAdapter:
                         )
                         error.websocket_attempt = True
                         raise error from exc
-                    # Codex switches immediately on HTTP 426. An SDK without
-                    # WebSocket support also cannot recover by reconnecting.
+                    # The upgrade failed before response.create could be sent.
                     self._websocket_unavailable = True
                     self._websocket_fallback_reason = "upgrade_required" if status == 426 else type(exc).__name__
                 else:
+                    if opened:
+                        if audit is not None:
+                            audit["turn_state_sent"] = has_affinity
+                        self._accept_turn_headers(self._websocket.response_headers(), audit)
+                        if self._turn_routing_headers():
+                            self._websocket_scoped_turn = turn_id
+                    if audit is not None:
+                        audit["turn_state_socket_affinity"] = (
+                            turn_id is not None and self._websocket_scoped_turn is turn_id
+                        )
                     try:
                         with self._websocket.stream(
                             params, cancel=cancel, timeout=self._cfg.timeout_seconds,
@@ -182,12 +255,19 @@ class ChatGPTAdapter:
                         raise
                     return
             if audit is not None:
-                audit.update(transport="http", sent_input_items=len(params["input"]))
+                audit.update(transport="http", sent_input_items=len(params["input"]),
+                             full_context_reason="http_full_context",
+                             turn_state_sent=TURN_STATE_HEADER in routing_headers)
                 if self._websocket_fallback_reason:
                     audit["websocket_fallback"] = self._websocket_fallback_reason
             if routing_headers:
                 params = {**params, "extra_headers": {**params.get("extra_headers", {}), **routing_headers}}
             with client.responses.create(**params) as stream:
+                raw = getattr(stream, "_raw_stream", None)
+                response = getattr(stream, "response", None) or getattr(raw, "response", None)
+                self._accept_turn_headers(getattr(response, "headers", None), audit)
+                if audit is not None:
+                    audit["request_submitted"] = True
                 yield stream, "http"
 
     @property
@@ -223,10 +303,14 @@ class ChatGPTAdapter:
             if message.get("type") == "additional_tools":
                 inputs.append(copy.deepcopy({key: message[key] for key in ("type", "role", "tools")}))
                 continue
+            if message.get("type") == "compaction":
+                inputs.append(copy.deepcopy(message))
+                continue
             if message.get("type") == "reasoning":
                 # Stateless Responses needs the opaque reasoning item, in place.
                 # Plain summaries without encrypted state cannot restore reasoning.
                 if (isinstance(message.get("encrypted_content"), str) and message["encrypted_content"]
+                        and "***" not in message["encrypted_content"]  # Legacy storage redaction marker.
                         and isinstance(message.get("id"), str) and message["id"]
                         and message["id"] not in self._rejected_reasoning_ids):
                     state = {key: copy.deepcopy(message[key]) for key in
@@ -335,6 +419,11 @@ class ChatGPTAdapter:
                         if cancel:
                             cancel.raise_if_cancelled()
                         kind = event.type
+                        if kind == "response.metadata" and self._accept_turn_headers(getattr(event, "headers", None), audit):
+                            if transport == "websocket":
+                                self._websocket_scoped_turn = current_codex_turn()[0]
+                                if audit is not None:
+                                    audit["turn_state_socket_affinity"] = True
                         if kind in {"response.failed", "response.error", "error", "response.incomplete"}:
                             failed = getattr(event, "response", None)
                             response_id = getattr(failed, "id", None)
@@ -383,6 +472,8 @@ class ChatGPTAdapter:
             else:
                 error_code = "stream_not_completed"
         except APIStatusError as exc:
+            if audit is not None:
+                audit["request_submitted"] = True
             request_id = exc.request_id or request_id
             http_status = exc.status_code
             if cancel:
@@ -402,6 +493,7 @@ class ChatGPTAdapter:
                                retry_after=_retry_after(exc), retryable=recovered) from None
         except Exception as exc:
             error_code = getattr(exc, "code", None) or type(exc).__name__
+            http_status = http_status or _status_code(exc)
             # Closing an in-flight stream can manifest as an SDK/transport error.
             if cancel:
                 cancel.raise_if_cancelled()

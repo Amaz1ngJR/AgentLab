@@ -196,19 +196,27 @@ def test_tools_summary_line_mentions_mcp_when_present():
     assert "MCP 2 个 server" in line
 
 
-def test_tools_command_lists_groups_and_skills():
-    from app import cli as cli_module
-    output = cli_module._handle_tools_command(None, "/tools")
+def test_tools_command_lists_groups_and_skills(tmp_path, monkeypatch):
+    monkeypatch.setattr("app.skills.loader.SKILLS_DIR", tmp_path)
+    skill_dir = tmp_path / "test-skill"
+    skill_dir.mkdir()
+    (skill_dir / "SKILL.md").write_text(
+        "---\nname: Test Skill\nenabled: true\n---\n", encoding="utf-8"
+    )
+
+    output = cli._handle_tools_command(None, "/tools")
     assert "内置工具" in output
     assert "[读取]" in output
     assert "read_file" in output
-    assert "Skill" in output
+    assert "Skill 1 个（默认启用 1 个）" in output
+    assert "[✓] test-skill" in output
 
 
-def test_tools_command_filters_to_skills_only():
-    from app import cli as cli_module
-    output = cli_module._handle_tools_command(None, "/tools skills")
-    assert "内置工具" not in output
+def test_tools_command_filters_to_skills_only_when_empty(tmp_path, monkeypatch):
+    monkeypatch.setattr("app.skills.loader.SKILLS_DIR", tmp_path)
+
+    output = cli._handle_tools_command(None, "/tools skills")
+    assert output == "skills/ 下没有可用的 Skill。"
 
 
 def test_model_detail_lines_show_reasoning_effort_on_its_own_line():

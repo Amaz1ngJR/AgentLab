@@ -90,6 +90,13 @@ class ModelRouter:
         ordered_tools = sorted(tools, key=lambda tool: tool["name"]) if tools else tools
         return rebuild(candidate, original, system=system, tools=ordered_tools)
 
+    def compact_native_history(self, messages, *, system, cancel=None, timeout=None):
+        from app.models.chatgpt_compaction import NativeCompactionError, compact_responses
+
+        if self.provider != "openai_chatgpt":
+            raise NativeCompactionError("Responses 原生压缩仅支持 ChatGPT OAuth")
+        return compact_responses(self._adapter, messages, system=system, cancel=cancel, timeout=timeout)
+
     def cache_hit_ratio(self, usage: dict) -> float | None:
         cached = usage.get("cache_read_input_tokens")
         total = usage.get("input_tokens")

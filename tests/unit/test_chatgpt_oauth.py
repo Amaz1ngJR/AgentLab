@@ -311,6 +311,124 @@ def test_default_websocket_continues_exact_prefix_and_resets_on_changed_history(
     connection.close.assert_called_once()
 
 
+def test_turn_state_survives_ws_reconnect_and_http_fallback_but_not_next_turn(adapter, monkeypatch):
+    from app.models.codex_turn import TURN_STATE_HEADER, codex_turn
+    from app.models.request_audit import observe_model_requests, ResponsesRequestPrefix
+
+    adapter._cfg.profile_name = "codex"
+    adapter.bind_conversation(cache_key="session")
+    client = MagicMock()
+    monkeypatch.setattr(adapter, "_client", lambda: client)
+    first, second = MagicMock(), MagicMock()
+    first._connection.response.headers = {}
+    second._connection.response.headers = {TURN_STATE_HEADER: "do-not-replace-first-route"}
+    first.recv.side_effect = [NS(type="response.metadata", headers={"X-Codex-Turn-State": "private-route"}),
+                             ConnectionResetError("WS broke")]
+    second.recv.side_effect = ConnectionResetError("WS broke again")
+    client.responses.connect.return_value.__enter__.side_effect = [first, second]
+    reply = complete([item(type="message", role="assistant", content=[{"type": "output_text", "text": "done"}])])
+    client.responses.create.return_value.__enter__.side_effect = [iter([reply]), iter([reply])]
+    history = [{"role": "user", "content": "hello"}]
+
+    @codex_turn
+    def first_turn():
+        for _ in range(2):
+            with pytest.raises(ProviderStreamError) as error:
+                adapter.create_message(history)
+        assert adapter.fallback_after_stream_retries(error.value)
+        assert adapter.create_message(history).text == "done"
+
+    @codex_turn
+    def next_turn():
+        assert adapter.create_message(history).text == "done"
+
+    events = []
+    with observe_model_requests(lambda kind, payload: events.append(payload)):
+        first_turn()
+        next_turn()
+    ws_headers = [call.kwargs["extra_headers"] for call in client.responses.connect.call_args_list]
+    http_requests = [call.kwargs for call in client.responses.create.call_args_list]
+    assert TURN_STATE_HEADER not in ws_headers[0]
+    assert ws_headers[1][TURN_STATE_HEADER] == http_requests[0]["extra_headers"][TURN_STATE_HEADER] == "private-route"
+    assert TURN_STATE_HEADER not in http_requests[1]["extra_headers"]
+    assert [event["turn_state_sent"] for event in events] == [False, True, True, False]
+    assert [event["turn_state_received"] for event in events] == [True, True, False, False]
+    assert all(event["request_submitted"] for event in events)
+    assert events[2]["full_context_reason"] == "http_full_context"
+    assert events[2]["send_fixed_prefix_sha256"] == ResponsesRequestPrefix.fixed_prefix(http_requests[0])[1]
+    assert events[2]["send_fixed_prefix_sha256"] != events[2]["fixed_prefix_sha256"]
+    assert "private-route" not in json.dumps(events)
+
+
+@pytest.mark.parametrize("turn_headers,expected", [
+    (["opaque"], "opaque"),
+    (["opaque", "opaque"], "opaque"),
+    (["opaque", "different"], None),
+])
+def test_websocket_upgrade_handles_repeated_response_headers(adapter, monkeypatch, turn_headers, expected):
+    from websockets.datastructures import Headers
+
+    from app.models.codex_turn import TURN_STATE_HEADER, codex_turn
+
+    adapter.bind_conversation(cache_key="session")
+    client = MagicMock()
+    monkeypatch.setattr(adapter, "_client", lambda: client)
+    socket = client.responses.connect.return_value.__enter__.return_value
+    socket._connection.response.headers = Headers([
+        ("Set-Cookie", "first=1"),
+        ("Set-Cookie", "second=2"),
+        *((TURN_STATE_HEADER, value) for value in turn_headers),
+    ])
+    socket.recv.return_value = complete([
+        item(type="message", role="assistant", content=[{"type": "output_text", "text": "done"}]),
+    ])
+
+    @codex_turn
+    def turn():
+        assert adapter.create_message([{"role": "user", "content": "hello"}]).text == "done"
+        assert adapter._turn_routing_headers().get(TURN_STATE_HEADER) == expected
+
+    turn()
+    socket.send_raw.assert_called_once()
+    client.responses.create.assert_not_called()
+
+
+def test_http_turn_state_is_retained_only_by_the_same_adapter_and_turn(adapter, monkeypatch):
+    from app.models.codex_turn import TURN_STATE_HEADER, codex_turn
+
+    adapter._cfg.chatgpt_websocket = False
+    other = ChatGPTAdapter(adapter._cfg)
+    client = MagicMock()
+    for current in (adapter, other):
+        current.bind_conversation(cache_key="session")
+        monkeypatch.setattr(current, "_client", lambda: client)
+    message = item(type="message", role="assistant", content=[{"type": "output_text", "text": "done"}])
+
+    class HttpStream:
+        def __init__(self, headers):
+            self.response = NS(headers=headers, status_code=200)
+
+        def __iter__(self):
+            return iter([complete([message])])
+
+    client.responses.create.return_value.__enter__.side_effect = [
+        HttpStream({TURN_STATE_HEADER: "opaque"}), HttpStream({}), HttpStream({}), HttpStream({}),
+    ]
+
+    @codex_turn
+    def turn():
+        adapter.create_message([])
+        other.create_message([])
+        adapter.create_message([])
+
+    turn()
+    codex_turn(lambda: adapter.create_message([]))()
+    calls = client.responses.create.call_args_list
+    assert [(call.kwargs.get("extra_headers") or {}).get(TURN_STATE_HEADER) for call in calls] == [
+        None, None, "opaque", None,
+    ]
+
+
 def test_websocket_connect_rejection_falls_back_before_sending_inference(adapter, monkeypatch):
     adapter.bind_conversation()
     message = item(type="message", role="assistant", content=[{"type": "output_text", "text": "done"}])
@@ -602,20 +720,23 @@ def test_codex_websocket_reopens_when_cache_scope_changes(adapter, monkeypatch):
     assert "previous_response_id" not in json.loads(fresh.send_raw.call_args.args[0])
 
 
-@pytest.mark.parametrize("status", [401, 403, 426])
+@pytest.mark.parametrize("status", [None, 401, 403, 426])
 def test_websocket_handshake_terminal_statuses(adapter, monkeypatch, status):
     from app.models.router import ModelRouter
     from websockets.datastructures import Headers
-    from websockets.exceptions import InvalidStatus
+    from websockets.exceptions import InvalidMessage, InvalidStatus
     from websockets.http11 import Response
 
     message = item(type="message", role="assistant", content=[{"type": "output_text", "text": "done"}])
     client = set_events(adapter, monkeypatch, [complete([message])])
-    client.responses.connect.side_effect = InvalidStatus(Response(status, "handshake rejected", Headers()))
+    client.responses.connect.side_effect = (
+        InvalidMessage("did not receive a valid HTTP response") if status is None
+        else InvalidStatus(Response(status, "handshake rejected", Headers()))
+    )
     router = ModelRouter(adapter, retry_sleep=lambda _: None)
     router.bind_cache_scope("session")
 
-    if status == 426:
+    if status in {None, 426}:
         assert router.create_message([]).text == "done"
         client.responses.create.assert_called_once()
     else:
@@ -623,6 +744,24 @@ def test_websocket_handshake_terminal_statuses(adapter, monkeypatch, status):
             router.create_message([])
         client.responses.create.assert_not_called()
     client.responses.connect.assert_called_once()
+
+
+def test_resume_preserves_reasoning_ciphertext_and_skips_legacy_redaction(adapter, tmp_path):
+    from app.storage import Storage
+
+    valid = {"type": "reasoning", "id": "rs_valid", "summary": [],
+             "encrypted_content": "prefix-sk-" + "x" * 24}
+    corrupted = {**valid, "id": "rs_old", "encrypted_content": "prefix-sk-***"}
+    user = {"role": "user", "content": "resume"}
+    storage = Storage(tmp_path / "reasoning.db")
+    try:
+        storage.create_session("session", "agent", "codex")
+        storage.save_messages("session", [valid, corrupted, user])
+        restored = storage.load_messages("session")
+        assert restored == [valid, corrupted, user]
+        assert adapter._input_items(restored) == [valid, *adapter._input_items([user])]
+    finally:
+        storage.close()
 
 
 def test_oauth_retries_rejected_reasoning_without_removing_visible_history(adapter, monkeypatch):

@@ -89,10 +89,12 @@ class ResponsesRequestPrefix:
         self._lock = Lock()
         self._previous = ()
 
-    def describe(self, params):
-        def encode(value):
-            return json.dumps(value, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    @staticmethod
+    def _encode(value):
+        return json.dumps(value, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
 
+    @classmethod
+    def fixed_prefix(cls, params):
         inputs = params["input"]
         fixed_count = next((i for i, item in enumerate(inputs)
                             if item.get("role") not in {"developer", "system"}), len(inputs))
@@ -100,17 +102,21 @@ class ResponsesRequestPrefix:
             "model", "instructions", "tools", "reasoning", "tool_choice", "prompt_cache_key",
         ) if key in params}
         fixed["input"] = inputs[:fixed_count]
-        encoded = [encode(item) for item in inputs]
+        return fixed_count, hashlib.sha256(cls._encode(fixed)).hexdigest()
+
+    def describe(self, params):
+        fixed_count, fixed_digest = self.fixed_prefix(params)
+        encoded = [self._encode(item) for item in params["input"]]
         digests = tuple(hashlib.sha256(item).digest() for item in encoded)
         with self._lock:
             previous, self._previous = self._previous, digests
         common = next((i for i, (before, after) in enumerate(zip(previous, digests))
                        if before != after), min(len(previous), len(digests)))
         return {
-            "input_items": len(inputs),
+            "input_items": len(encoded),
             "input_bytes": 2 + sum(map(len, encoded)) + max(0, len(encoded) - 1),
             "fixed_prefix_items": fixed_count,
-            "fixed_prefix_sha256": hashlib.sha256(encode(fixed)).hexdigest(),
+            "fixed_prefix_sha256": fixed_digest,
             "previous_input_items": len(previous) if previous else None,
             "common_input_prefix_items": common if previous else None,
         }

@@ -102,6 +102,54 @@ class ContextManager:
     def bind_context_model(self, llm) -> None:
         self._context_model = llm
 
+    def _compact_oauth(self, llm, messages, *, system, tools, cancel, estimated, verification):
+        from app.models.append_prefix import INSTRUCTION
+        from app.models.chatgpt_compaction import NativeCompactionError
+
+        candidate = [item for item in messages if not item.get(INSTRUCTION)
+                     and item.get("type") != "additional_tools"]
+        # Do not compress the pending user input before it has been sampled.
+        tail = []
+        while candidate and candidate[-1].get("role") == "user" and candidate[-1].get("type") in {None, "message"}:
+            tail.append(candidate.pop())
+        if not any(item.get("role") == "assistant" or item.get("type") in {
+            "compaction", "function_call", "function_call_output", "reasoning",
+        } for item in candidate):
+            return False
+
+        strategy = "responses_native_compaction"
+        self._emit(RunEvent(kind=events.CONTEXT_COMPACTION_STARTED,
+                            payload={"token_before": estimated, "strategy": strategy}))
+        try:
+            output = llm.compact_native_history(
+                candidate, system=system, cancel=cancel,
+                timeout=VERIFICATION_COMPACTION_SECONDS if verification else None,
+            )
+            replacement = llm.rebuild_request_history(
+                [*output, *reversed(tail)], messages, system=system, tools=tools,
+            )
+            after = self.estimate(replacement, system=system, tools=tools)
+            min_savings = VERIFICATION_COMPACTION_MIN_SAVINGS if verification else 1
+            if after > self.budget.safe_input_limit or estimated - after < min_savings:
+                raise NativeCompactionError("原生压缩后的历史仍过大或没有节省足够上下文")
+            if cancel is not None:
+                cancel.raise_if_cancelled()
+        except NativeCompactionError as exc:
+            if not verification:
+                self._remember_failure(estimated, str(exc))
+            self._emit(RunEvent(kind=events.CONTEXT_COMPACTION_FAILED, text=str(exc),
+                                payload={"strategy": strategy}))
+            return False
+
+        messages[:] = replacement
+        self._failed_compaction = None
+        self._warned = False
+        self.last_summary = None
+        self._emit(RunEvent(kind=events.CONTEXT_COMPACTION_COMPLETED, text="已使用 Responses 原生压缩",
+                            payload={"token_before": estimated, "token_after": after,
+                                     "strategy": strategy}))
+        return True
+
     def _remember_failure(self, estimated: int, reason: str) -> None:
         self._failed_compaction = {
             "input_tokens": estimated, "retry_at": time.monotonic() + 300,
@@ -290,6 +338,11 @@ class ContextManager:
                 return False
             if status != "compact" or self.retry_status(est).get("blocked"):
                 return False
+
+        model = self._context_model or getattr(self._compressor, "_llm", None)
+        if getattr(model, "provider", None) == "openai_chatgpt":
+            return self._compact_oauth(model, messages, system=system, tools=tools, cancel=cancel,
+                                       estimated=est, verification=verification)
 
         compaction_started = time.monotonic()
         started_event_sent = False

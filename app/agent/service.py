@@ -16,6 +16,7 @@ from app.agent.cancel import CancelToken, Cancelled
 from app.agent.session_router import SessionRouter
 from app.agent.submission import SubmissionQueue, SubmissionQueueOverloaded, TurnSubmission
 from app.agent.user_questions import QUESTION_ACTION
+from app.models.codex_turn import codex_turn_scope
 from app.models.request_audit import observe_model_requests
 from app.protocol.envelopes import EventEnvelope, utc_now
 from app.protocol.errors import RuntimeFailure
@@ -778,17 +779,17 @@ class RuntimeService:
             # 测试替身和第三方 AgentSession。
             if images:
                 chat_kwargs["images"] = images
-            result = execute_chat(message, **chat_kwargs)
-            # Do not acknowledge input and then lose it at the last model boundary.
-            # A late steering message becomes a follow-up inside this same run.
-            while True:
-                pending = token.finish_or_drain_steering()
-                if not pending:
-                    break
-                if token.cancelled:
-                    session.messages.extend({"role": "user", "content": text} for text in pending)
-                    break
-                result = execute_chat("\n\n".join(pending), cancel=token)
+            with codex_turn_scope():
+                result = execute_chat(message, **chat_kwargs)
+                # Late steering becomes a follow-up in the same turn.
+                while True:
+                    pending = token.finish_or_drain_steering()
+                    if not pending:
+                        break
+                    if token.cancelled:
+                        session.messages.extend({"role": "user", "content": text} for text in pending)
+                        break
+                    result = execute_chat("\n\n".join(pending), cancel=token)
             session.last_turn_usage = accumulated_usage
             session.last_turn_seconds = accumulated_seconds
             self.router.persist(target_id)

@@ -165,10 +165,25 @@ class _BoundedModel:
         self.retry_until_cancelled = retry_until_cancelled
         self.request_metrics: list[dict] = []
 
-    def create_message(self, messages, **kwargs):
+    @property
+    def provider(self):
+        return getattr(self.source, "provider", None)
+
+    def compact_native_history(self, messages, **kwargs):
+        self._consume_round()
+        return self.source.compact_native_history(messages, **kwargs)
+
+    def rebuild_request_history(self, candidate, original, **kwargs):
+        rebuild = getattr(self.source, "rebuild_request_history", None)
+        return rebuild(candidate, original, **kwargs) if callable(rebuild) else candidate
+
+    def _consume_round(self):
         if self.rounds >= self.limit:
             raise Cancelled("budget_exhausted: model round limit")
         self.rounds += 1
+
+    def create_message(self, messages, **kwargs):
+        self._consume_round()
         if self.retry_until_cancelled:
             kwargs["retry_until_cancelled"] = True
         started = time.monotonic()
@@ -306,8 +321,9 @@ class SubagentRuntimeFactory:
                 child.messages.append({"role": "user", "content": self.parent_context})
         if self.preserve_system:
             child._system = self.parent_system
+        from app.models.codex_turn import codex_turn_scope
         try:
-            with cancel.callback(child_cancel.cancel), use_workspace_root(workspace):
+            with cancel.callback(child_cancel.cancel), use_workspace_root(workspace), codex_turn_scope():
                 timer.start()
                 # 自动模式不继承父级免审批；子级使用独立审批策略和硬预算。
                 if self.lightweight:

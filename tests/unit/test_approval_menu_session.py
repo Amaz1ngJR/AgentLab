@@ -13,6 +13,7 @@ composer 真正运行期间菜单仍能读到按键并返回。
 """
 import threading
 import time
+from contextvars import copy_context
 from unittest.mock import patch
 
 import pytest
@@ -125,47 +126,62 @@ def test_menu_does_not_steal_the_composer_app(fake_tty):
 
 
 def test_menu_returns_while_a_composer_app_is_running(fake_tty):
-    """composer 在自己的 loop 里运行时,菜单仍能读到按键并返回。
-
-    这是用户实际遇到的形态:聊天进行中弹出审批菜单。未修复时菜单的
-    KeyPressEvent 绑定到 composer,``event.app.exit()`` 退错对象,菜单永不返回。
-    回归发生时菜单会一直阻塞,因此这里把菜单放进后台线程并限时等待 —— 失败时
-    断言超时,而不是把测试套件挂死。
-    """
+    """菜单与运行中的 composer 隔离 AppSession，且不会结束 composer。"""
     import asyncio
 
-    with create_pipe_input() as pipe:
-        composer = PromptSession(input=pipe, output=DummyOutput())
+    # 本用例只验证 AppSession 隔离；共用 stdin 的交接由 LiveTurnInput 测试覆盖。
+    with create_pipe_input() as composer_input, create_pipe_input() as menu_input, \
+         create_app_session(input=menu_input, output=DummyOutput()) as caller_session:
+        composer = PromptSession(input=composer_input, output=DummyOutput())
+        composer_ready = threading.Event()
+        menu_ready = threading.Event()
+        answer = {}
+
+        class _Probe(menu_module.Application):
+            def run(self):
+                def ready():
+                    answer["session"] = get_app_session()
+                    menu_ready.set()
+
+                return super().run(pre_run=ready)
 
         def drive():
             try:
-                asyncio.run(composer.prompt_async("> "))
-            except BaseException:
+                asyncio.run(composer.prompt_async("> ", pre_run=composer_ready.set))
+            except EOFError:
                 pass
 
-        composer_thread = threading.Thread(target=drive, daemon=True)
-        composer_thread.start()
-        time.sleep(0.5)
-
-        answer = {}
-
         def open_menu():
-            with create_app_session(input=pipe, output=DummyOutput()):
+            try:
                 answer["result"] = menu_module.select_menu(
                     [("接受", "yes"), ("拒绝", "no")],
                     header_lines=["● shell"],
                     title="是否允许执行?",
                 )
+            except EOFError:
+                pass
 
-        menu_thread = threading.Thread(target=open_menu, daemon=True)
-        typer = _press(pipe, "1", delay=0.5)
-        try:
-            menu_thread.start()
-            menu_thread.join(5)
-            assert not menu_thread.is_alive(), "审批菜单没有响应按键（按键退出到了别的 app）"
-        finally:
-            typer.join(2)
-            pipe.send_text("\x04")
-            composer_thread.join(2)
+        # 模拟生产 worker 继承 composer 的上下文：两个线程初始共享 AppSession。
+        composer_thread = threading.Thread(target=copy_context().run, args=(drive,), daemon=True)
+        menu_thread = threading.Thread(target=copy_context().run, args=(open_menu,), daemon=True)
+        with patch.object(menu_module, "Application", _Probe):
+            composer_thread.start()
+            try:
+                assert composer_ready.wait(5), "composer 未启动"
+                menu_thread.start()
+                assert menu_ready.wait(5), "审批菜单未启动"
+                assert answer["session"] is not caller_session
 
-        assert answer["result"] == "yes"
+                menu_input.send_text("1")
+                menu_thread.join(5)
+                assert not menu_thread.is_alive(), "审批菜单没有响应按键"
+                assert answer["result"] == "yes"
+                assert composer_thread.is_alive(), "审批菜单意外结束了 composer"
+            finally:
+                menu_input.close()
+                composer_input.close()
+                if menu_thread.ident is not None:
+                    menu_thread.join(2)
+                composer_thread.join(2)
+
+    assert not composer_thread.is_alive()

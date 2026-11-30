@@ -43,7 +43,7 @@ def _portable_for(session, messages: list[dict], previous_route: tuple[str, str]
         return make_history_portable(messages)
 
     native_oauth = any(isinstance(m, dict) and (
-        m.get(INSTRUCTION) or m.get("type") == "additional_tools"
+        m.get(INSTRUCTION) or m.get("type") in {"additional_tools", "compaction"}
         or (m.get("type") == "function_call" and m.get("namespace") == "agentlab")
     ) for m in messages)
     if native_oauth:

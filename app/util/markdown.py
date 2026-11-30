@@ -14,7 +14,7 @@ from __future__ import annotations
 import os
 import re
 
-from app.util.text import display_width, strip_ansi
+from app.util.text import display_width, wrap_styled
 
 RESET = "\033[0m"
 BOLD = "\033[1m"
@@ -333,29 +333,46 @@ class MarkdownRenderer:
             return ""
         rows = [r for r in self._table if not TABLE_SEP_RE.match(r)]
         self._table = []
-        cells = [[c.strip() for c in row.strip().strip("|").split("|")] for row in rows]
+        cells = [[c.strip().expandtabs(4) for c in row.strip()[1:-1].split("|")] for row in rows]
         if not cells:
             return ""
         columns = max(len(r) for r in cells)
         cells = [r + [""] * (columns - len(r)) for r in cells]
         rendered = [[self._inline(c) for c in row] for row in cells]
-        widths = [
-            max(display_width(strip_ansi(row[i])) for row in rendered)
-            for i in range(columns)
-        ]
+        terminal_width = max(2, self._width_fn() - 1)
+        available = terminal_width - (columns * 3 + 1)
+        if available < columns * 2:
+            # A grid cannot fit even two display cells per column.
+            out = []
+            for row in rendered[1:] or rendered:
+                if out:
+                    out.append("")
+                for header, value in zip(rendered[0], row):
+                    label = f"{header}: {value}" if len(rendered) > 1 else value
+                    out.extend(wrap_styled(label, terminal_width))
+            return "\n".join(out) + "\n"
+
+        widths = [max(2, max(display_width(row[i]) for row in rendered)) for i in range(columns)]
+        # Start with the shortest columns so spare space can go to long cells.
+        for offset, i in enumerate(sorted(range(columns), key=widths.__getitem__)):
+            widths[i] = min(widths[i], available // (columns - offset))
+            available -= widths[i]
 
         def border(left, middle, right):
             return self._base + left + middle.join("─" * (w + 2) for w in widths) + right + RESET
 
         out = [border("┌", "┬", "┐")]
         for index, row in enumerate(rendered):
-            padded = []
-            for i, cell in enumerate(row):
-                space = widths[i] - display_width(strip_ansi(cell))
-                left = space // 2 if index == 0 else 0
-                padded.append(" " * (left + 1) + cell + " " * (space - left + 1))
+            wrapped = [wrap_styled(cell, width) for cell, width in zip(row, widths)]
             sep = f"{self._base}│{RESET}{self._base}"
-            out.append(f"{self._base}│{sep.join(padded)}{self._base}│{RESET}")
+            for line in range(max(map(len, wrapped))):
+                padded = []
+                for fragments, width in zip(wrapped, widths):
+                    cell = fragments[line] if line < len(fragments) else ""
+                    space = width - display_width(cell)
+                    left = space // 2 if index == 0 else 0
+                    padded.append(" " * (left + 1) + cell + " " * (space - left + 1))
+                out.append(f"{self._base}│{sep.join(padded)}{self._base}│{RESET}")
             if index < len(rendered) - 1:
                 out.append(border("├", "┼", "┤"))
         out.append(border("└", "┴", "┘"))

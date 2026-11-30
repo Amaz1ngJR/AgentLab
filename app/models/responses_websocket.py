@@ -113,6 +113,12 @@ class ResponsesWebSocket:
                 **({"extra_headers": extra_headers} if extra_headers else {}),
             ).__enter__()
             self._last_activity = time.monotonic()
+            return True
+        return False
+
+    def response_headers(self):
+        socket_transport = getattr(self.connection, "_connection", None)
+        return getattr(getattr(socket_transport, "response", None), "headers", None)
 
     def close(self):
         connection, self.connection = self.connection, None
@@ -192,6 +198,8 @@ class ResponsesWebSocket:
                     connection.send_raw(json.dumps(payload, ensure_ascii=False))
                 except Exception as exc:
                     raise _transport_error("Responses WebSocket send interrupted", exc, audit, phase="send") from exc
+                if audit is not None:
+                    audit["request_submitted"] = True
                 yield events()
             response = getattr(terminal, "response", None)
             if (getattr(terminal, "type", None) == "response.completed"
