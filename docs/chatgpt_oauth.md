@@ -213,9 +213,17 @@ developer 指令不因这项清理被自动删除。请求允许列表、本地�
 
 ## WebSocket 续接
 
-OAuth 对话默认优先使用 WebSocket。旧环境可运行 `python -m pip install -r requirements.txt`
-补齐依赖。如果客户端不支持 WebSocket 或握手遇到兼容性问题，会在发送推理请求前回退到 HTTP，
-并在会话内复用 HTTP 连接。如需固定使用 HTTP，在 `.env` 中设置 `LLM_CHATGPT_WEBSOCKET=0`。
+OAuth 对话默认优先使用 WebSocket。临时握手失败或推理流中断时，按 Codex 的默认预算最多重试
+5 次；重连后用完整上下文发起新请求，不沿用断开连接上的续接 ID。重试用尽后，当前会话切换到
+HTTPS，并使用独立的重试预算。服务端返回 HTTP 426 或客户端缺少 WebSocket 支持时直接降级；
+401/403 不作为网络故障重试或降级。如果断线前服务端已受理请求，重试可能再次触发推理；未完成
+响应中的工具调用不会执行。旧环境可运行 `python -m pip install -r requirements.txt` 补齐依赖；
+如需固定使用 HTTP，在 `.env` 中设置 `LLM_CHATGPT_WEBSOCKET=0`。
+
+已绑定会话的 `codex` profile 在 WebSocket 握手和 HTTPS（含降级）请求中发送相同的
+`session-id` 和 `thread-id`；两种传输的请求体也使用相同的 `prompt_cache_key`。
+这些字段用于请求路由，不保证命中；命中量以服务端返回的 `cached_tokens` 为准。
+OAuth 注册和公开 Responses API 端点不变。
 
 只有请求设置保持一致且历史完整追加时，才会在同一条 WebSocket 连接上发送新增输入项。
 历史压缩或改写后会重新发送当前上下文。CLI 的 `WS 新增 N 项` 表示实际发送的增量项数，

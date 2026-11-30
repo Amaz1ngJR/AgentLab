@@ -2,14 +2,64 @@
 from __future__ import annotations
 
 import json
+import platform
+import re
+import socket
 import threading
 import time
 from contextlib import contextmanager
+from urllib import request
 
 from app.agent.cancel import close_on_cancel
 from app.models.openai_adapter import ProviderStreamError
 
 _TERMINAL = {"response.completed", "response.failed", "response.incomplete", "response.error", "error"}
+
+
+def _windows_websocket_proxy(host: str) -> str | None:
+    if not isinstance(host, str) or request.getproxies_environment():
+        return None
+
+    import winreg
+
+    proxies = request.getproxies_registry()
+    proxy = proxies.get("socks") or proxies.get("https")
+    if not proxy:
+        return None
+    try:
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER,
+                            r"Software\Microsoft\Windows\CurrentVersion\Internet Settings") as key:
+            bypass = str(winreg.QueryValueEx(key, "ProxyOverride")[0])
+    except OSError:
+        return None
+    entries = bypass.split(";")
+    if "" not in entries:
+        return None
+
+    # urllib on Windows treats an empty entry as a regex that matches every host.
+    # Match the remaining exclusions before overriding WebSocket proxy discovery.
+    ip_patterns = []
+    for entry in filter(None, entries):
+        if entry == "<local>":
+            if "." not in host:
+                return None
+            continue
+        pattern = re.escape(entry).replace(r"\*", ".*").replace(r"\?", ".")
+        if re.match(pattern, host, re.IGNORECASE):
+            return None
+        if re.fullmatch(r"[0-9.*?]+", entry):
+            ip_patterns.append(pattern)
+    if ip_patterns:
+        try:
+            address = socket.gethostbyname(host)
+        except OSError:
+            pass
+        else:
+            if any(re.match(pattern, address) for pattern in ip_patterns):
+                return None
+    if proxies.get("socks") and proxy.startswith("http://"):
+        return "socks5h://" + proxy.removeprefix("http://")
+    return proxy
 
 
 def _transport_error(message, exc, audit, *, phase):
@@ -24,7 +74,12 @@ def _transport_error(message, exc, audit, *, phase):
         if close_codes:
             audit["websocket_close_codes"] = close_codes
     details = [error_type, *(f"{direction}={code}" for direction, code in close_codes.items())]
-    return ProviderStreamError(f"{message} ({', '.join(details)})")
+    from websockets.exceptions import ConnectionClosed
+
+    return ProviderStreamError(
+        f"{message} ({', '.join(details)})",
+        retryable=phase == "receive_timeout" or isinstance(exc, (OSError, EOFError, ConnectionClosed)),
+    )
 
 
 class ResponsesWebSocket:
@@ -33,7 +88,7 @@ class ResponsesWebSocket:
         self.anchor = None
         self._last_activity = 0.0
 
-    def open(self, client, timeout):
+    def open(self, client, timeout, *, extra_headers=None):
         transport = getattr(self.connection, "_connection", None)
         if transport is not None:
             try:
@@ -50,9 +105,12 @@ class ResponsesWebSocket:
                 except Exception:
                     pass
         if self.connection is None:
+            options = {"open_timeout": timeout, "close_timeout": 1, "ping_interval": None}
+            if platform.system() == "Windows" and (proxy := _windows_websocket_proxy(client.base_url.host)):
+                options["proxy"] = proxy
             self.connection = client.responses.connect(
-                max_retries=0, websocket_connection_options={"open_timeout": timeout, "close_timeout": 1,
-                                                            "ping_interval": None},
+                max_retries=0, websocket_connection_options=options,
+                **({"extra_headers": extra_headers} if extra_headers else {}),
             ).__enter__()
             self._last_activity = time.monotonic()
 
@@ -133,8 +191,6 @@ class ResponsesWebSocket:
                 try:
                     connection.send_raw(json.dumps(payload, ensure_ascii=False))
                 except Exception as exc:
-                    # A broken connection can leave admission unknown. Do not
-                    # automatically resend the same billable input over HTTP.
                     raise _transport_error("Responses WebSocket send interrupted", exc, audit, phase="send") from exc
                 yield events()
             response = getattr(terminal, "response", None)

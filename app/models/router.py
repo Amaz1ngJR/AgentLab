@@ -39,7 +39,10 @@ class ModelRouter:
     ):
         self._adapter = adapter
         self._context_window = ContextWindowResolver(adapter)
-        self._breaker = ProviderCircuitBreaker()
+        self._stream_max_retries = getattr(type(adapter), "stream_max_retries", 2)
+        self._switch_transport = (adapter.fallback_after_stream_retries
+                                  if hasattr(type(adapter), "fallback_after_stream_retries") else None)
+        self._breaker = ProviderCircuitBreaker(failure_threshold=self._stream_max_retries + 1)
         self._retry_sleep = retry_sleep
         self._last_request: dict | None = None
         self._last_cache_hit_ratio: float | None = None
@@ -52,7 +55,10 @@ class ModelRouter:
         self._cache_group = hashlib.sha256(scope_data.encode()).hexdigest()
         bind_conversation = getattr(self._adapter, "bind_conversation", None)
         if callable(bind_conversation):
-            bind_conversation()
+            if self.provider == "openai_chatgpt" and self.profile_name == "codex":
+                bind_conversation(cache_key=self._cache_group)
+            else:
+                bind_conversation()
 
     def bind_reasoning_recovery(self, load, save) -> None:
         bind = getattr(self._adapter, "bind_reasoning_recovery", None)
@@ -263,7 +269,9 @@ class ModelRouter:
                 discard_partial=discard_partial,
                 sleep=self._retry_sleep,
                 # Only local inference can keep retrying through an unattended run.
-                max_retries=None if retry_until_cancelled and self.configured_provider == "ollama" else 2,
+                max_retries=(None if retry_until_cancelled and self.configured_provider == "ollama"
+                             else self._stream_max_retries),
+                switch_transport=self._switch_transport,
             )
         usage = getattr(response, "usage", None) or {}
         if self.provider == "openai_chatgpt":

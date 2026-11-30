@@ -34,7 +34,7 @@ from app.tools.builtin.files import (
 from app.tools.registry import Tool, ToolExecutionError, current_cancel_token
 from app.tools.output_budget import OUTPUT_TOKEN_LIMIT_SCHEMA
 from app.tools.rtk_builtin import BuiltinRTK
-from app.util.process import run_process
+from app.util.process import decode_process_output, run_process
 from app.util.process_sandbox import ProcessSandboxError, sandbox_command
 
 # 单次预览上限（字符）；完整输出由 output_archive 留存。
@@ -93,9 +93,9 @@ def _run_shell(args: dict) -> str:
         stdout, stderr, returncode = completed.stdout, completed.stderr, completed.returncode
     except subprocess.TimeoutExpired as exc:
         details = []
+        windows = platform.system() == "Windows"
         for part in (exc.output, exc.stderr):
-            if isinstance(part, bytes):
-                part = part.decode("utf-8", errors="replace")
+            part = decode_process_output(part, windows=windows)
             if part:
                 details.append(part.rstrip())
         partial = "\n".join(details)

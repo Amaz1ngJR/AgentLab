@@ -13,6 +13,7 @@ from app.models.openai_adapter import (
     _repair_responses_tool_pairs, _to_responses_tool,
 )
 from app.models.protocol import ModelResponse, ToolCall
+from app.models.provider_retry import _retry_after, _status_code, classify_provider_error
 from app.models.cache_usage import cache_usage
 from app.models.request_audit import ResponsesRequestPrefix, emit_request_event, start_request
 from app.models.token_progress import StreamingTokenProgress
@@ -55,6 +56,8 @@ class ChatGPTError(ProviderStreamError):
 
 
 class ChatGPTAdapter:
+    stream_max_retries = 5  # Codex's default budget per transport.
+
     def __init__(self, cfg):
         self._cfg = cfg
         self.tokens = TokenManager(cfg.chatgpt_account)
@@ -64,14 +67,23 @@ class ChatGPTAdapter:
         self._sdk = None
         self._websocket = ResponsesWebSocket()
         self._websocket_unavailable = False
+        self._websocket_fallback_reason = None
         self._session_bound = False
+        self._responses_cache_key = None
         self._rejected_reasoning_ids: set[str] = set()
         self._save_rejected_reasoning = None
 
     replays_encrypted_reasoning = True
 
-    def bind_conversation(self):
-        self._session_bound = True
+    def bind_conversation(self, *, cache_key=None):
+        key = cache_key if self._cfg.profile_name == "codex" else None
+        with self._transport_lock:
+            self._session_bound = True
+            if key != self._responses_cache_key:
+                self._websocket.close()
+                self._websocket_unavailable = False
+                self._websocket_fallback_reason = None
+                self._responses_cache_key = key
 
     def bind_reasoning_recovery(self, load, save):
         route = json.dumps([self.provider, self.model, self._cfg.profile_name, self._cfg.chatgpt_account])
@@ -98,8 +110,17 @@ class ChatGPTAdapter:
                     self._sdk.close()
                 self._sdk = OpenAI(api_key=token, base_url=RESOURCE, organization="", project="",
                                    timeout=self._cfg.timeout_seconds, max_retries=0)
-                self._websocket_unavailable = False
             return self._sdk
+
+    def fallback_after_stream_retries(self, exc):
+        with self._transport_lock:
+            if self._websocket_unavailable or not getattr(exc, "websocket_attempt", False):
+                return False
+            self._websocket_unavailable = True
+            self._websocket_fallback_reason = "stream_retries_exhausted"
+            with suppress(Exception):
+                self._websocket.close()
+            return True
 
     def close(self):
         with self._client_lock:
@@ -118,29 +139,54 @@ class ChatGPTAdapter:
             client = self._client()
             if not self._session_bound:
                 resources.callback(self.close)
+            routing_headers = {}
+            if self._responses_cache_key:
+                # AgentLab uses one stable conversation ID for both Codex headers.
+                key = self._responses_cache_key
+                routing_headers = {"session-id": key, "thread-id": key}
+                params = {**params, "prompt_cache_key": key}
             if self._session_bound and self._cfg.chatgpt_websocket and not self._websocket_unavailable:
+                if audit is not None:
+                    audit["transport"] = "websocket"
                 try:
-                    self._websocket.open(client, min(10, self._cfg.timeout_seconds))
+                    self._websocket.open(client, min(10, self._cfg.timeout_seconds), extra_headers=routing_headers)
                 except Exception as exc:
                     if cancel is not None:
                         cancel.raise_if_cancelled()
-                    status = getattr(getattr(exc, "response", None), "status_code", None)
-                    if status in {401, 403}:
-                        raise ChatGPTError("admission_denied", status=status) from exc
-                    # No inference was sent. Keep using the public HTTP route
-                    # on this adapter if the SDK or handshake lacks support.
+                    status = _status_code(exc)
+                    missing_support = isinstance(exc, ImportError) or isinstance(exc.__cause__, ImportError)
+                    if status != 426 and not missing_support:
+                        decision = classify_provider_error(exc)
+                        error = ChatGPTError(
+                            "websocket_handshake_failed" if status not in {401, 403} else "admission_denied",
+                            status=status, retry_after=_retry_after(exc),
+                            retryable=decision.retryable or (status is None and isinstance(exc, OSError))
+                            or status in {408, 429} or (
+                                isinstance(status, int) and 500 <= status <= 599),
+                        )
+                        error.websocket_attempt = True
+                        raise error from exc
+                    # Codex switches immediately on HTTP 426. An SDK without
+                    # WebSocket support also cannot recover by reconnecting.
                     self._websocket_unavailable = True
-                    if audit is not None:
-                        audit["websocket_fallback"] = type(exc).__name__
+                    self._websocket_fallback_reason = "upgrade_required" if status == 426 else type(exc).__name__
                 else:
-                    with self._websocket.stream(
-                        params, cancel=cancel, timeout=self._cfg.timeout_seconds,
-                        encode_output=self._input_items, audit=audit,
-                    ) as stream:
-                        yield stream, "websocket"
+                    try:
+                        with self._websocket.stream(
+                            params, cancel=cancel, timeout=self._cfg.timeout_seconds,
+                            encode_output=self._input_items, audit=audit,
+                        ) as stream:
+                            yield stream, "websocket"
+                    except Exception as exc:
+                        exc.websocket_attempt = True
+                        raise
                     return
             if audit is not None:
                 audit.update(transport="http", sent_input_items=len(params["input"]))
+                if self._websocket_fallback_reason:
+                    audit["websocket_fallback"] = self._websocket_fallback_reason
+            if routing_headers:
+                params = {**params, "extra_headers": {**params.get("extra_headers", {}), **routing_headers}}
             with client.responses.create(**params) as stream:
                 yield stream, "http"
 
@@ -350,7 +396,6 @@ class ChatGPTAdapter:
                 code = "rate_limit_exceeded"
             error_code = code or "admission_denied"
             recovered = self._recover_encrypted_history(error_code, http_status, params, audit)
-            from app.models.provider_retry import _retry_after
             raise ChatGPTError(error_code, status=exc.status_code,
                                request_id=exc.request_id,
                                param=error.get("param") if isinstance(error, dict) else None,

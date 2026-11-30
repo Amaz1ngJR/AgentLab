@@ -6,16 +6,26 @@ on:
     paths:
       - ".github/workflows/mcp-cross-platform.yml"
       - "app/mcp/**"
+      - "app/models/responses_websocket.py"
+      - "app/tools/builtin/shell.py"
+      - "app/util/process.py"
       - "config/mcp_servers.example.yaml"
       - "requirements.txt"
+      - "tests/unit/test_chatgpt_oauth.py"
       - "tests/unit/test_mcp_*.py"
+      - "tests/unit/test_shell_tool.py"
   pull_request:
     paths:
       - ".github/workflows/mcp-cross-platform.yml"
       - "app/mcp/**"
+      - "app/models/responses_websocket.py"
+      - "app/tools/builtin/shell.py"
+      - "app/util/process.py"
       - "config/mcp_servers.example.yaml"
       - "requirements.txt"
+      - "tests/unit/test_chatgpt_oauth.py"
       - "tests/unit/test_mcp_*.py"
+      - "tests/unit/test_shell_tool.py"
 
 jobs:
   mcp-tests:
@@ -30,15 +40,15 @@ jobs:
           - macos-latest
 
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
 
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@v6
         with:
           python-version: "3.11"
 
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@v6
         with:
-          node-version: "20"
+          node-version: "24"
 
       - name: Install Python dependencies
         run: |
@@ -54,4 +64,13 @@ jobs:
           tests/unit/test_mcp_config.py
           tests/unit/test_mcp_manager.py
           tests/unit/test_mcp_adapter.py
+          -q
+
+      - name: Run Windows shell and WebSocket regression tests
+        if: runner.os == 'Windows'
+        run: >-
+          python -m pytest
+          tests/unit/test_shell_tool.py::test_windows_shell_decodes_chinese_output
+          tests/unit/test_shell_tool.py::test_windows_shell_decodes_mixed_line_endings
+          tests/unit/test_chatgpt_oauth.py::test_websocket_ignores_blank_windows_proxy_exclusions
           -q

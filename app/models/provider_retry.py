@@ -285,6 +285,7 @@ def call_with_retry(
     sleep: Callable[[float], None] = time.sleep,
     random_fn: Callable[[], float] = random.random,
     discard_partial: Callable[[BaseException], None] | None = None,
+    switch_transport: Callable[[BaseException], bool] | None = None,
 ) -> Any:
     """带退避重试地调用 ``call``。
 
@@ -295,6 +296,8 @@ def call_with_retry(
     ``call`` 可能在失败前已经通过回调把半个答案推给了 UI，重试会把同一段内容再推
     一遍（屏幕重复），更糟的是"残文"会被当成最终答案。调用方在这里把自己的
     增量缓冲作废，重试才是干净的。
+
+    ``switch_transport`` 可在有限预算用尽后切换协议，并给新协议独立的重试预算。
 
     回调安全：``discard_partial`` / ``on_retry`` 触碰 UI 与终端（清屏、写 stdout），
     可能抛异常（终端状态异常、BrokenPipe、锁竞争…）。它们抛错绝不能打断重试循环，
@@ -343,6 +346,16 @@ def call_with_retry(
                 # 转成 Cancelled，不能再进入网络重试。
                 cancel.raise_if_cancelled()
             decision = classify_provider_error(exc)
+            if (decision.retryable and max_retries is not None and attempt >= max_retries
+                    and switch_transport is not None and switch_transport(exc)):
+                # The replacement transport gets an independent retry budget.
+                breaker.record_success()
+                _safe(discard_partial, exc)
+                delay = decision.retry_after_seconds or 0.0
+                _safe(on_retry, attempt + 1, delay, exc)
+                _interruptible_sleep(delay, cancel=cancel, sleep=sleep)
+                attempt = 0
+                continue
             if decision.retryable:
                 breaker.record_failure(exc)
             elif not decision.retryable:

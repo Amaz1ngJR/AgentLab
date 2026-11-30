@@ -214,6 +214,9 @@ def _iter_events_with_repaired_snapshot(stream, cancel=None):
         return
 
     output_format = getattr(stream, "_MessageStream__output_format", NOT_GIVEN)
+    # 新版 SDK 把工具输入 JSON 的累积缓冲移到了 MessageStream 上。
+    json_bufs = getattr(stream, "_MessageStream__json_bufs", None)
+    accumulate_kwargs = {"json_bufs": json_bufs} if json_bufs is not None else {}
     # 直接读写私有字段：current_message_snapshot 属性在快照为空时会 assert。
     snapshot_attr = "_MessageStream__final_message_snapshot"
     for event in raw_stream:
@@ -257,6 +260,7 @@ def _iter_events_with_repaired_snapshot(stream, cancel=None):
                 event=event,
                 current_snapshot=getattr(stream, snapshot_attr, None),
                 output_format=output_format,
+                **accumulate_kwargs,
             )
         except (IndexError, AttributeError) as exc:
             raise ProviderStreamError(

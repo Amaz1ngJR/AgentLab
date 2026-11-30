@@ -393,7 +393,8 @@ def test_parallel_tool_calls_keep_their_arguments():
     stream = _malformed_stream([
         _message_start(),
         _tool_start(0, "shell", "t0"), _tool_start(1, "read_file", "t1"),
-        _json_delta(0, '{"command":"ls"}'), _json_delta(1, '{"path":"a"}'),
+        _json_delta(0, '{"command":'), _json_delta(1, '{"path":'),
+        _json_delta(0, '"ls"}'), _json_delta(1, '"a"}'),
         _block_stop(0), _block_stop(1), _message_stop(),
     ])
     list(_iter_events_with_repaired_snapshot(stream))

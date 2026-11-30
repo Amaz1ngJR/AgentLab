@@ -1,9 +1,10 @@
 import json
+import sys
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
 from types import SimpleNamespace as NS
-from unittest.mock import MagicMock
+from unittest.mock import DEFAULT, MagicMock
 
 import pytest
 
@@ -322,6 +323,38 @@ def test_websocket_connect_rejection_falls_back_before_sending_inference(adapter
     assert client.responses.create.call_count == 2
 
 
+@pytest.mark.parametrize("profile", ["codex", "another_oauth_profile"])
+def test_https_cache_identity_is_stable_and_limited_to_codex_profile(adapter, monkeypatch, profile):
+    from app.models.request_audit import observe_model_requests
+    from app.models.router import ModelRouter
+
+    adapter._cfg.profile_name = profile
+    adapter._cfg.chatgpt_websocket = False
+    message = item(type="message", role="assistant", content=[{"type": "output_text", "text": "done"}])
+    result = complete([message])
+    result.response.usage.input_tokens_details = NS(cached_tokens=4)
+    client = set_events(adapter, monkeypatch, [result])
+    router = ModelRouter(adapter)
+    scopes = ["session-a", "session-a", "session-b"]
+    with observe_model_requests(lambda *_: None):
+        for scope in scopes:
+            router.bind_cache_scope(scope)
+            client.responses.create.return_value.__enter__.return_value = iter([result])
+            assert router.create_message([]).usage["cache_read_input_tokens"] == 4
+
+    sent = [call.kwargs for call in client.responses.create.call_args_list]
+    keys = [params.get("prompt_cache_key") for params in sent]
+    for params, key in zip(sent, keys):
+        headers = params["extra_headers"]
+        assert headers["X-Client-Request-Id"].startswith("agentlab-")
+        assert headers.get("session-id") == headers.get("thread-id") == key
+    if profile == "codex":
+        assert keys[0] and keys[0] == keys[1] != keys[2]
+        assert all(key not in scopes for key in keys)
+    else:
+        assert keys == [None, None, None]
+
+
 def test_websocket_expired_previous_response_retries_with_full_history(adapter, monkeypatch):
     from app.models.router import ModelRouter
 
@@ -412,6 +445,33 @@ def test_idle_websocket_is_replaced_before_submission(monkeypatch):
     assert client.responses.connect.call_args.kwargs["websocket_connection_options"]["ping_interval"] is None
 
 
+@pytest.mark.parametrize(("bypass", "env", "uses_proxy"), [
+    (";localhost;;*.example.com", {}, True),
+    (";api.openai.com;", {}, False),
+    (";192.0.2.*;", {}, False),
+    ("localhost", {}, False),
+    (";localhost;", {"no": "api.openai.com"}, False),
+])
+def test_websocket_ignores_blank_windows_proxy_exclusions(monkeypatch, bypass, env, uses_proxy):
+    from app.models import responses_websocket as ws
+
+    proxy = "http://127.0.0.1:7890"
+    registry = MagicMock()
+    registry.QueryValueEx.return_value = (bypass, 1)
+    monkeypatch.setitem(sys.modules, "winreg", registry)
+    monkeypatch.setattr(ws.platform, "system", lambda: "Windows")
+    monkeypatch.setattr(ws.request, "getproxies_environment", lambda: env)
+    monkeypatch.setattr(ws.request, "getproxies_registry", lambda: {"https": proxy}, raising=False)
+    monkeypatch.setattr(ws.socket, "gethostbyname", lambda _: "192.0.2.10")
+    client = MagicMock()
+    client.base_url.host = "api.openai.com"
+
+    ws.ResponsesWebSocket().open(client, 10)
+
+    options = client.responses.connect.call_args.kwargs["websocket_connection_options"]
+    assert options.get("proxy") == (proxy if uses_proxy else None)
+
+
 def test_rejected_reasoning_survives_reload_and_stays_session_scoped(adapter, tmp_path):
     from app.agent.profiles import AgentProfile
     from app.agent.runtime import AgentSession
@@ -452,31 +512,117 @@ def test_rejected_reasoning_survives_reload_and_stays_session_scoped(adapter, tm
         storage.close()
 
 
-def test_websocket_disconnect_after_submission_does_not_replay(adapter, monkeypatch):
-    from app.models.openai_adapter import ProviderStreamError
+def test_websocket_disconnect_retries_with_full_input_and_discards_partial(adapter, monkeypatch):
     from app.models.request_audit import observe_model_requests
     from app.models.router import ModelRouter
 
-    client = MagicMock()
-    connection = client.responses.connect.return_value.__enter__.return_value
+    client, connection, fresh = MagicMock(), MagicMock(), MagicMock()
+    client.responses.connect.return_value.__enter__.side_effect = [connection, fresh]
     disconnect = OSError("connection lost")
     disconnect.rcvd = NS(code=1011)
-    connection.recv.side_effect = disconnect
+    connection.recv.side_effect = [NS(type="response.output_text.delta", output_index=0, delta="partial"), disconnect]
+    message = item(type="message", role="assistant", content=[{"type": "output_text", "text": "done"}])
+    fresh.recv.return_value = complete([message])
     monkeypatch.setattr(adapter, "_client", lambda: client)
     router = ModelRouter(adapter, retry_sleep=lambda delay: None)
     router.bind_cache_scope("session")
 
     events = []
+    discard = MagicMock()
     with observe_model_requests(lambda kind, payload: events.append(payload)):
-        with pytest.raises(ProviderStreamError, match=r"interrupted after submission \(OSError, rcvd=1011\)"):
-            router.create_message([{"role": "user", "content": "first"}])
+        response = router.create_message([{"role": "user", "content": "first"}], discard_partial=discard)
+    assert response.text == "done"
     assert events[0]["websocket_failure_phase"] == "receive"
     assert events[0]["websocket_exception_type"] == "OSError"
     assert events[0]["websocket_close_codes"] == {"rcvd": 1011}
 
     connection.send_raw.assert_called_once()
     connection.close.assert_called_once()
+    discard.assert_called_once()
+    first_payload = json.loads(connection.send_raw.call_args.args[0])
+    retry_payload = json.loads(fresh.send_raw.call_args.args[0])
+    assert retry_payload["input"] == first_payload["input"]
+    assert "previous_response_id" not in retry_payload
     client.responses.create.assert_not_called()
+
+
+@pytest.mark.parametrize("phase", ["handshake", "receive"])
+def test_websocket_exhaustion_switches_to_http_for_the_session(adapter, monkeypatch, phase):
+    from app.models.router import ModelRouter
+
+    adapter._cfg.profile_name = "codex"
+    message = item(type="message", role="assistant", content=[{"type": "output_text", "text": "done"}])
+    client = set_events(adapter, monkeypatch, [complete([message])])
+    connects = client.responses.connect
+    if phase == "handshake":
+        connects.side_effect = ConnectionResetError("connection lost")
+    else:
+        connects.return_value.__enter__.return_value.recv.side_effect = ConnectionResetError("connection lost")
+    creates = client.responses.create
+    creates.side_effect = [ConnectionResetError("HTTP connection lost") for _ in range(5)] + [DEFAULT, DEFAULT]
+    router = ModelRouter(adapter, retry_sleep=lambda _: None)
+    router.bind_cache_scope("session")
+
+    assert router.create_message([]).text == "done"
+    client.responses.create.return_value.__enter__.return_value = iter([complete([message])])
+    assert router.create_message([]).text == "done"
+    assert connects.call_count == 6  # Initial attempt plus five Codex retries.
+    assert creates.call_count == 7  # HTTP has a fresh retry budget, then the next turn stays on HTTP.
+    keys = {call.kwargs["prompt_cache_key"] for call in creates.call_args_list}
+    assert len(keys) == 1
+    key = next(iter(keys))
+    headers = {"session-id": key, "thread-id": key}
+    assert all(call.kwargs["extra_headers"] == headers for call in connects.call_args_list)
+    assert all(call.kwargs["extra_headers"] == headers for call in creates.call_args_list)
+    if phase == "receive":
+        connection = connects.return_value.__enter__.return_value
+        assert connection.send_raw.call_count == 6
+        assert all(json.loads(call.args[0])["prompt_cache_key"] == key for call in connection.send_raw.call_args_list)
+
+
+def test_codex_websocket_reopens_when_cache_scope_changes(adapter, monkeypatch):
+    from app.models.router import ModelRouter
+
+    adapter._cfg.profile_name = "codex"
+    client, old, fresh = MagicMock(), MagicMock(), MagicMock()
+    client.responses.connect.return_value.__enter__.side_effect = [old, fresh]
+    message = item(type="message", role="assistant", content=[{"type": "output_text", "text": "done"}])
+    old.recv.return_value = fresh.recv.return_value = complete([message])
+    monkeypatch.setattr(adapter, "_client", lambda: client)
+    router = ModelRouter(adapter)
+
+    for scope in ("first", "first", "second"):
+        router.bind_cache_scope(scope)
+        assert router.create_message([]).text == "done"
+
+    first, second = client.responses.connect.call_args_list
+    assert first.kwargs["extra_headers"]["session-id"] != second.kwargs["extra_headers"]["session-id"]
+    assert old.send_raw.call_count == 2
+    old.close.assert_called_once()
+    assert "previous_response_id" not in json.loads(fresh.send_raw.call_args.args[0])
+
+
+@pytest.mark.parametrize("status", [401, 403, 426])
+def test_websocket_handshake_terminal_statuses(adapter, monkeypatch, status):
+    from app.models.router import ModelRouter
+    from websockets.datastructures import Headers
+    from websockets.exceptions import InvalidStatus
+    from websockets.http11 import Response
+
+    message = item(type="message", role="assistant", content=[{"type": "output_text", "text": "done"}])
+    client = set_events(adapter, monkeypatch, [complete([message])])
+    client.responses.connect.side_effect = InvalidStatus(Response(status, "handshake rejected", Headers()))
+    router = ModelRouter(adapter, retry_sleep=lambda _: None)
+    router.bind_cache_scope("session")
+
+    if status == 426:
+        assert router.create_message([]).text == "done"
+        client.responses.create.assert_called_once()
+    else:
+        with pytest.raises(ChatGPTError, match="admission_denied"):
+            router.create_message([])
+        client.responses.create.assert_not_called()
+    client.responses.connect.assert_called_once()
 
 
 def test_oauth_retries_rejected_reasoning_without_removing_visible_history(adapter, monkeypatch):
@@ -893,7 +1039,7 @@ def test_long_run_oauth_retries_remain_bounded(adapter, monkeypatch):
         return "completed"
     monkeypatch.setattr(routing, "call_with_retry", retry)
     assert routing.ModelRouter(adapter).create_message([], retry_until_cancelled=True) == "completed"
-    assert seen["max_retries"] == 2
+    assert seen["max_retries"] == 5
 
 
 def test_context_window_uses_account_metadata_and_caches(adapter, monkeypatch):

@@ -38,6 +38,10 @@ servers:
     args:
       - "-y"
       - "@playwright/mcp@latest"
+      # 可选：取消下面两行注释以使用已安装的 Edge；用 Chrome 时将 msedge 改为 chrome。
+      # 不指定时由 Playwright MCP 选择；不支持 system-default。
+      # - "--browser"
+      # - "msedge"
       # ── 隔离 profile 示例(默认安全)── 去掉下面 --user-data-dir 两行即为隔离 ──
       # ── Named 持久化 profile 示例 ──────────────────────────────────────────
       - "--user-data-dir"

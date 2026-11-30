@@ -12,6 +12,7 @@ from app.tools.builtin.shell import (
     _run_shell,
 )
 from app.tools.registry import ToolExecutionError, ToolRegistry
+from app.util.process import decode_process_output
 
 
 def _make_completed(stdout: str = "", stderr: str = "", returncode: int = 0):
@@ -70,6 +71,43 @@ def test_run_shell_includes_stderr_on_failure(monkeypatch, tmp_path):
     assert "[stderr]" in out
     assert "command not found" in out
     assert "[exit code: 127]" in out
+
+
+@pytest.mark.parametrize("timed_out", [False, True])
+def test_windows_shell_decodes_chinese_output(monkeypatch, tmp_path, timed_out):
+    monkeypatch.setenv("WORKSPACE_ROOT", str(tmp_path))
+    monkeypatch.setattr("platform.system", lambda: "Windows")
+    monkeypatch.setattr("locale.getpreferredencoding", lambda _: "cp936")
+    stdout = "db068c8 feat(agent): 完善上下文压缩与恢复\n".encode("utf-8")
+    stderr = "命令未找到\r\n".encode("cp936") + "请先安装 WSL\r\r\n".encode("utf-16-le")
+
+    def fake_run(argv, **kwargs):
+        if timed_out:
+            raise subprocess.TimeoutExpired(argv, 30, output=stdout, stderr=stderr)
+        return subprocess.CompletedProcess(argv, 1, stdout, stderr)
+
+    monkeypatch.setattr(subprocess, "run", fake_run)
+    with pytest.raises(ToolExecutionError) as exc:
+        _run_shell({"command": "git log -6 --oneline; gh --version; wsl --list --quiet"})
+    output = str(exc.value)
+    assert "完善上下文压缩与恢复" in output
+    assert "命令未找到" in output
+    assert "请先安装 WSL" in output
+    assert "\x00" not in output
+    assert ("timeout:" if timed_out else "[exit code: 1]") in output
+
+
+@pytest.mark.parametrize("newline", ["\n", "\r\n"])
+def test_windows_shell_decodes_mixed_line_endings(newline):
+    data = (
+        f"Git 输出{newline}第二行{newline}".encode("utf-8")
+        + "请先安装 WSL\r\n上一步未完成\r\n".encode("utf-16-le")
+        + "普通输出\n无结尾换行".encode("utf-8")
+    )
+
+    assert decode_process_output(data, windows=True) == (
+        "Git 输出\n第二行\n请先安装 WSL\n上一步未完成\n普通输出\n无结尾换行"
+    )
 
 
 def test_run_shell_custom_timeout(monkeypatch, tmp_path):
