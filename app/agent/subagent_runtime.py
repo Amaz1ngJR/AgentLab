@@ -275,6 +275,8 @@ class SubagentRuntimeFactory:
         allowed &= {tool.name for tool in self.tools.all()}
         if spec.read_only:
             allowed &= READ_ONLY_TOOLS
+        if spec.file_scope:
+            allowed.discard("shell")
         child_tools = RestrictedToolRegistry(
             self.tools, allowed, max_calls=min(spec.max_tool_calls, self.max_tool_calls),
             workspace=workspace, file_scope=spec.file_scope,
@@ -306,7 +308,7 @@ class SubagentRuntimeFactory:
             system=(f"{self.parent_system}\n\n【子 Agent 约束】\n"
                     f"角色: {spec.role}。只完成委派目标，不得创建子 Agent、扩权、合并或推送。\n"
                     f"工作区: {workspace}\n结果应列出发现、证据、验证结果与未解决问题。\n"
-                    f"实际可用工具: {', '.join(sorted(allowed - ({'shell'} if spec.file_scope else set()))) or '无'}。\n"
+                    f"实际可用工具: {', '.join(sorted(allowed)) or '无'}。\n"
                     + CHILD_GUIDANCE),
             max_steps=max(1, min(spec.max_steps, self.max_steps)),
             on_event=forward, messages=([

@@ -499,6 +499,97 @@ def test_websocket_expired_previous_response_retries_with_full_history(adapter, 
     client.responses.create.assert_not_called()
 
 
+@pytest.mark.parametrize("with_compaction", [False, True])
+def test_websocket_replays_tool_definitions_after_compaction(adapter, monkeypatch, with_compaction):
+    from app.models.request_audit import observe_model_requests
+    from app.models.router import ModelRouter
+
+    client = MagicMock()
+    socket = client.responses.connect.return_value.__enter__.return_value
+    call = item(type="function_call", id="fc_1", call_id="call_1", name="echo", arguments="{}")
+    reply = item(type="message", role="assistant", content=[{"type": "output_text", "text": "done"}])
+    first = complete([call])
+    first.response.id = "resp_with_tools"
+
+    def receive():
+        payload = json.loads(socket.send_raw.call_args.args[0])
+        if socket.send_raw.call_count == 1:
+            return first
+        if with_compaction and "previous_response_id" in payload:
+            return NS(type="error", status=400, error={
+                "code": "invalid_request_error", "param": "tool_choice",
+                "message": "Tool choice 'echo' not found in 'tools' parameter.",
+            })
+        return complete([reply])
+
+    socket.recv.side_effect = receive
+    monkeypatch.setattr(adapter, "_client", lambda: client)
+    router = ModelRouter(adapter)
+    router.bind_cache_scope("session")
+    history = [{"role": "user", "content": "first"}]
+    router.prepare_request_history(history, TOOLS, "policy")
+    if with_compaction:
+        history.insert(-1, {"type": "compaction", "id": "cmp_1", "encrypted_content": "opaque"})
+    requests = []
+    with observe_model_requests(lambda kind, payload: requests.append(payload)):
+        history.extend(router.create_message(history, tools=TOOLS, system="policy").provider_payload)
+        history.extend(router.format_tool_results([ToolResult("call_1", "result")]))
+        assert router.create_message(history, tools=TOOLS, system="policy").text == "done"
+
+    initial, followup = [json.loads(call.args[0]) for call in socket.send_raw.call_args_list]
+    assert followup["tool_choice"] == initial["tool_choice"]
+    if with_compaction:
+        assert "previous_response_id" not in followup
+        assert followup["input"][:len(initial["input"])] == initial["input"]
+        assert requests[-1]["full_context_reason"] == "compacted_tool_history"
+    else:
+        assert followup["previous_response_id"] == "resp_with_tools"
+        assert len(followup["input"]) == 1
+    assert followup["input"][-1]["type"] == "function_call_output"
+    client.responses.create.assert_not_called()
+
+
+def test_direct_terminal_hint_keeps_automatic_tool_choice_on_wire(adapter, monkeypatch):
+    from app.agent.runtime import AgentSession
+    from app.models.router import ModelRouter
+    from app.tools.registry import Tool, ToolRegistry
+
+    client = MagicMock()
+    socket = client.responses.connect.return_value.__enter__.return_value
+    monkeypatch.setattr(adapter, "_client", lambda: client)
+    router = ModelRouter(adapter)
+    router.bind_cache_scope("session")
+    registry = ToolRegistry()
+    executed = []
+
+    def execute(args):
+        executed.append(args)
+        return '{"status":"exited","exit_code":0}'
+
+    for name in ("exec_command", "write_stdin", "read_request_stats"):
+        registry.register(Tool(name, name, {"type": "object"}, execute))
+    refusal = item(type="message", role="assistant",
+                   content=[{"type": "output_text", "text": "没有终端"}])
+    call = item(type="function_call", id="fc_start", call_id="call_start",
+                name="exec_command", arguments='{"command":"true"}')
+    reply = item(type="message", role="assistant",
+                 content=[{"type": "output_text", "text": "已执行"}])
+    responses = iter([complete([refusal]), complete([call]), complete([reply])])
+
+    socket.recv.side_effect = responses
+    session = AgentSession(router, registry, orchestrate=False)
+    session.messages = [{"role": "user", "content": "你来操作试一下"}]
+
+    assert session.chat("继续") == "已执行"
+    assert executed == [{"command": "true"}]
+    first, retry, last = [json.loads(entry.args[0]) for entry in socket.send_raw.call_args_list]
+    assert [payload["tool_choice"]["mode"] for payload in (first, retry, last)] == ["auto"] * 3
+    assert first["tool_choice"] == retry["tool_choice"] == last["tool_choice"]
+    assert "尚无命令退出记录" in json.dumps(retry["input"], ensure_ascii=False)
+    assert {tool["name"] for entry in session.messages if entry.get("type") == "additional_tools"
+            for tool in entry["tools"]} == {"read_request_stats", "exec_command", "write_stdin"}
+
+
 def test_websocket_nested_error_keeps_code_and_redacted_diagnostics(adapter, monkeypatch):
     from openai.resources.responses.responses import ResponsesConnection
     from app.models.request_audit import observe_model_requests
@@ -1420,3 +1511,134 @@ def test_real_sdk_sends_reasoning_back_after_tool_call(adapter, monkeypatch):
     assert sent[1]["encrypted_content"] == "opaque_ciphertext"
     assert sent[2]["phase"] == "commentary"
     assert sent[3]["namespace"] == "agentlab"
+
+
+def _stable_history(router):
+    history = [{"role": "user", "content": "run it"}]
+    router.prepare_request_history(history, TOOLS, "policy")
+    return history
+
+
+def test_required_tool_choice_declares_active_tools_at_top_level(adapter, monkeypatch):
+    from app.models.router import ModelRouter
+
+    client = MagicMock()
+    socket = client.responses.connect.return_value.__enter__.return_value
+    call = item(type="function_call", id="fc_1", call_id="call_1", name="echo", arguments="{}")
+    socket.recv.return_value = complete([call])
+    monkeypatch.setattr(adapter, "_client", lambda: client)
+    router = ModelRouter(adapter, retry_sleep=lambda _: None)
+    router.bind_cache_scope("session")
+    history = _stable_history(router)
+
+    router.create_message(history, tools=TOOLS, system="policy", require_tool=True)
+
+    payload = json.loads(socket.send_raw.call_args.args[0])
+    assert payload["tool_choice"]["mode"] == "required"
+    assert [tool["name"] for tool in payload["tools"]] == ["echo"]
+    assert not any(entry.get("type") == "additional_tools" for entry in payload["input"])
+    assert any(entry.get("type") == "additional_tools" for entry in history)  # Local history is untouched.
+    router.close()
+
+
+@pytest.mark.parametrize("param", ["tools", "tools[0].name", "tool_choice"])
+def test_required_tool_choice_falls_back_to_auto_after_tools_validation_error(adapter, monkeypatch, param):
+    from app.models.request_audit import observe_model_requests
+    from app.models.router import ModelRouter
+
+    client, old, fresh = MagicMock(), MagicMock(), MagicMock()
+    client.responses.connect.return_value.__enter__.side_effect = [old, fresh]
+    old.recv.return_value = NS(type="error", status=400, error={
+        "code": "invalid_request_error", "param": param, "message": "Duplicate tool definition.",
+    })
+    reply = item(type="message", role="assistant", content=[{"type": "output_text", "text": "done"}])
+    fresh.recv.side_effect = [complete([reply]), complete([reply])]
+    monkeypatch.setattr(adapter, "_client", lambda: client)
+    router = ModelRouter(adapter, retry_sleep=lambda _: None)
+    router.bind_cache_scope("session")
+    history = _stable_history(router)
+    events = []
+
+    with observe_model_requests(lambda kind, payload: events.append(payload)):
+        assert router.create_message(history, tools=TOOLS, system="policy", require_tool=True).text == "done"
+
+    rejected = json.loads(old.send_raw.call_args.args[0])
+    retry = json.loads(fresh.send_raw.call_args.args[0])
+    assert rejected["tool_choice"]["mode"] == "required"
+    assert retry["tool_choice"]["mode"] == "auto" and "tools" not in retry
+    assert any(entry.get("type") == "additional_tools" for entry in retry["input"])
+    assert any(event.get("required_tool_choice_rejected") for event in events)
+
+    # The gateway already refused this shape once; do not probe it again.
+    router.create_message(history, tools=TOOLS, system="policy", require_tool=True)
+    later = json.loads(fresh.send_raw.call_args.args[0])
+    assert later["tool_choice"]["mode"] == "auto" and "tools" not in later
+    router.close()
+
+
+def test_unrelated_validation_error_does_not_drop_required_tool_choice(adapter, monkeypatch):
+    from app.models.router import ModelRouter
+
+    client = MagicMock()
+    socket = client.responses.connect.return_value.__enter__.return_value
+    socket.recv.return_value = NS(type="error", status=400, error={
+        "code": "invalid_request_error", "param": "input", "message": "Invalid input.",
+    })
+    monkeypatch.setattr(adapter, "_client", lambda: client)
+    router = ModelRouter(adapter, retry_sleep=lambda _: None)
+    router.bind_cache_scope("session")
+    history = _stable_history(router)
+
+    with pytest.raises(ChatGPTError):
+        router.create_message(history, tools=TOOLS, system="policy", require_tool=True)
+    assert adapter._required_mode_rejected is False
+    assert socket.send_raw.call_count == 1
+    router.close()
+
+
+def test_turn_spends_one_required_retry_then_corrects_with_plain_messages(adapter, monkeypatch):
+    from app.agent.runtime import MAX_FORCED_TOOL_RETRIES, AgentSession
+    from app.models.router import ModelRouter
+    from app.tools.registry import Tool, ToolRegistry
+
+    assert MAX_FORCED_TOOL_RETRIES == 1
+    client = MagicMock()
+    socket = client.responses.connect.return_value.__enter__.return_value
+    monkeypatch.setattr(adapter, "_client", lambda: client)
+    router = ModelRouter(adapter)
+    router.bind_cache_scope("session")
+    outputs = iter(["started", '{"status":"running","session_id":"p1"}'])
+    registry = ToolRegistry()
+    registry.register(Tool("exec_command", "exec_command", {"type": "object"}, lambda args: next(outputs)))
+    registry.register(Tool("write_stdin", "write_stdin", {"type": "object"},
+                           lambda args: '{"status":"exited","exit_code":0}'))
+    registry.register(Tool("read_request_stats", "read_request_stats", {"type": "object"}, lambda args: "{}"))
+
+    def call(index, name, arguments):
+        return item(type="function_call", id=f"fc_{index}", call_id=f"call_{index}",
+                    name=name, arguments=arguments)
+
+    def say(text):
+        return item(type="message", role="assistant", content=[{"type": "output_text", "text": text}])
+
+    socket.recv.side_effect = iter([
+        complete([call(1, "exec_command", '{"command":"make"}')]),   # No exit status in the output.
+        complete([say("完成了")]),                                    # Claims completion without evidence.
+        complete([call(2, "exec_command", '{"command":"make"}')]),   # Forced retry: now a live session.
+        complete([say("在跑")]),                                      # Stops again without polling.
+        complete([call(3, "write_stdin", '{"session_id":"p1"}')]),   # Plain correction is enough.
+        complete([say("已执行")]),
+    ])
+    session = AgentSession(router, registry, orchestrate=False)
+
+    assert session.chat("请运行测试") == "已执行"
+    payloads = [json.loads(entry.args[0]) for entry in socket.send_raw.call_args_list]
+    modes = [payload["tool_choice"]["mode"] for payload in payloads]
+    assert modes == ["auto", "auto", "required", "auto", "auto", "auto"]
+    forced, second_correction = payloads[2], payloads[4]
+    assert {tool["name"] for tool in forced["tools"]} == {"exec_command", "write_stdin"}
+    assert "尚未获得命令退出记录" in json.dumps(forced["input"], ensure_ascii=False)
+    # The second correction keeps every tool available and lets the model answer in text.
+    assert "tools" not in second_correction
+    assert "请用 write_stdin 轮询：p1" in json.dumps(second_correction["input"], ensure_ascii=False)
+    assert len(second_correction["tool_choice"]["tools"]) == 3

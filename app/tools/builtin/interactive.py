@@ -41,6 +41,7 @@ import threading
 import time
 
 from app.agent.context_budget import estimate_tokens
+from app.agent.terminal_execution import record_session_state
 from app.tools.builtin.command_pipes import PipeCommandSession
 from app.tools.output_budget import OUTPUT_TOKEN_LIMIT_SCHEMA, fit_prefix, fits_output, truncate_tool_output
 from app.util.process_sandbox import ProcessSandboxError, sandbox_command
@@ -326,7 +327,7 @@ def make_terminal_tools(manager: PtySessionManager) -> list:
     from app.agent.cancel import Cancelled
     from app.tools.builtin.files import WorkspacePathError, _outside_workspace_approval, _resolve_within_workspace
     from app.tools.builtin.shell import _build_argv
-    from app.tools.registry import Tool, ToolExecutionError, current_cancel_token
+    from app.tools.registry import ProcessFailure, Tool, ToolExecutionError, current_cancel_token
 
     def collect(session: PtySession | PipeCommandSession, wait_ms: int, max_tokens: int | None) -> str:
         cancel = current_cancel_token()
@@ -345,7 +346,7 @@ def make_terminal_tools(manager: PtySessionManager) -> list:
             manager.close(session.id)
             if isinstance(exc, Cancelled):
                 raise
-            raise ToolExecutionError(f"command session failed: {exc}") from exc
+            raise ProcessFailure(f"command session failed: {exc}") from exc
         return _command_result(result, output.strip(), max_tokens)
 
     def exec_command(args: dict) -> str:
@@ -363,7 +364,7 @@ def make_terminal_tools(manager: PtySessionManager) -> list:
         try:
             _, session = manager.open_argv(_build_argv(command), cwd=str(cwd))
         except (OSError, ProcessSandboxError) as exc:
-            raise ToolExecutionError(f"failed to start command: {exc}") from exc
+            raise ProcessFailure(f"failed to start command: {exc}") from exc
         return collect(session, args.get("yield_time_ms", 1000), args.get("max_output_tokens"))
 
     def write_stdin(args: dict) -> str:
@@ -380,7 +381,7 @@ def make_terminal_tools(manager: PtySessionManager) -> list:
                 raise
             except OSError as exc:
                 manager.close(sid)
-                raise ToolExecutionError(f"failed to write stdin: {exc}") from exc
+                raise ProcessFailure(f"failed to write stdin: {exc}") from exc
         default_wait = 250 if chars else 10000
         return collect(session, min(args.get("yield_time_ms", default_wait), 30000 if chars else 300000),
                        args.get("max_output_tokens"))
@@ -430,6 +431,7 @@ def make_terminal_tools(manager: PtySessionManager) -> list:
         initial = session.read_until_idle(
             idle=idle, timeout=timeout, cancel=current_cancel_token(),
         )
+        record_session_state(sid, session.alive, session.exit_code, wait_for_exit=session.wait_for_exit)
         status = process_status(session) if session.wait_for_exit else (
             "" if session.accepts_input else "\n[session 已结束]"
         )
@@ -470,6 +472,7 @@ def make_terminal_tools(manager: PtySessionManager) -> list:
         out = session.read_until_idle(
             idle=idle, timeout=timeout, cancel=current_cancel_token(),
         )
+        record_session_state(sid, session.alive, session.exit_code, wait_for_exit=session.wait_for_exit)
         status = process_status(session) if session.wait_for_exit else (
             "" if session.accepts_input else f"\n[session {sid} 已结束]"
         )
@@ -481,7 +484,10 @@ def make_terminal_tools(manager: PtySessionManager) -> list:
         sid = (args.get("session_id") or "").strip()
         if not sid:
             return "refused: 缺少 session_id"
+        session = manager.get(sid)
         ok = manager.close(sid)
+        if session is not None:
+            record_session_state(sid, False, session.exit_code, executed=False)
         return f"已关闭 session {sid}" if ok else f"未知 session_id '{sid}'"
 
     def _list(args: dict) -> str:

@@ -225,6 +225,7 @@ class ModelRouter:
         discard_partial: Optional[Callable[[BaseException], None]] = None,
         on_retry: Optional[Callable[[int, float, BaseException], None]] = None,
         retry_until_cancelled: bool = False,
+        require_tool: bool = False,
     ) -> ModelResponse:
         if tools:
             tools = sorted(tools, key=lambda tool: tool["name"])
@@ -242,6 +243,8 @@ class ModelRouter:
             adapter_kwargs["system"] = None
         if cancel is not None and _accepts_keyword(self._adapter.create_message, "cancel"):
             adapter_kwargs["cancel"] = cancel
+        if require_tool and tools and _accepts_keyword(self._adapter.create_message, "require_tool"):
+            adapter_kwargs["require_tool"] = True
         cfg = getattr(self._adapter, "_cfg", None)
         if (self.provider == "openai" and getattr(cfg, "prompt_cache_enabled", False)
                 and not self._cache_key_rejected
@@ -267,7 +270,7 @@ class ModelRouter:
                 self._cache_key_rejected = True
                 return self._adapter.create_message(messages, **adapter_kwargs)
 
-        with request_group(on_retry, enabled=True) as report_retry:
+        with request_group(on_retry, enabled=True, profile_name=self.profile_name) as report_retry:
             response = call_with_retry(
                 invoke_adapter,
                 on_retry=report_retry,
@@ -338,6 +341,7 @@ def call_create_message(
     discard_partial: Optional[Callable[[BaseException], None]] = None,
     on_retry: Optional[Callable[[int, float, BaseException], None]] = None,
     retry_until_cancelled: bool = False,
+    require_tool: bool = False,
     on_wait: Optional[Callable[[], None]] = None,
 ) -> ModelResponse:
     """转发 create_message，只在目标接受时才传可选关键字参数。
@@ -360,6 +364,7 @@ def call_create_message(
         "discard_partial": discard_partial,
         "on_retry": on_retry,
         "retry_until_cancelled": retry_until_cancelled if retry_until_cancelled else None,
+        "require_tool": True if require_tool else None,
     }
     for name, value in optional.items():
         if value is not None and _accepts_keyword(method, name):

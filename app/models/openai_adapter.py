@@ -316,7 +316,7 @@ class OpenAIAdapter:
         if tools:
             # Responses API 的工具定义是扁平结构,直接 name / parameters,不嵌套 function
             params["tools"] = [_to_responses_tool(t) for t in tools]
-        self._request_prefix.record(params)
+        self._request_prefix.record(params, base_url=getattr(self._client, "base_url", self._cfg.base_url))
 
         # ── 流式累积状态 ────────────────────────────────────────────────────
         # 输入 token 只能在服务端 usage 到达时确定。Responses API 通常只在

@@ -11,6 +11,7 @@ from pathlib import Path
 
 from app.agent.approval import request_tool_approval
 from app.agent.cancel import Cancelled, CancelToken
+from app.tools.builtin.shell import reported_exit_code
 from app.tools.registry import Tool, ToolExecutionError
 from app.workspace.worktree import WorktreeManager
 
@@ -75,10 +76,13 @@ def _integrate_shared(result, *, workspace, tools, approval, checks, cancel, fil
             if action:
                 _approve_delivery(approval, shell, action, args, cancel, phase="verification")
             output, error = tools.execute("shell", args, approved_action=action, cancel=cancel)
-        evidence.append({"command": command, "output": output[:4000], "error": error})
+        exit_code = reported_exit_code(output)
+        failed = bool(error) or (exit_code is not None and exit_code != 0)
+        evidence.append({"command": command, "output": output[:4000],
+                         "error": failed, "exit_code": exit_code})
         if scope_state(workspace, file_scope) != expected:
             raise ToolExecutionError("verification changed the deliverable; review required")
-        if error:
+        if failed:
             return {"status": "verification_failed", "workspace_mode": "shared", "evidence": evidence}
     cancel.raise_if_cancelled()
     if scope_state(workspace, file_scope) != expected:
@@ -200,8 +204,11 @@ def integrate_result(result, *, workspace: Path, tools, approval, checks: list[s
             if action:
                 _approve_delivery(approval, shell, action, args, cancel, phase="verification")
             output, error = tools.execute("shell", args, approved_action=action, cancel=cancel)
-        evidence.append({"command": command, "output": output[:4000], "error": error})
-        if error:
+        exit_code = reported_exit_code(output)
+        failed = bool(error) or (exit_code is not None and exit_code != 0)
+        evidence.append({"command": command, "output": output[:4000],
+                         "error": failed, "exit_code": exit_code})
+        if failed:
             return {"status": "verification_failed", "evidence": evidence}
     cancel.raise_if_cancelled()
     if patch_bytes(manager, result.worktree) != patch:

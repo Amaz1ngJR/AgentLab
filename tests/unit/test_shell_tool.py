@@ -11,7 +11,7 @@ from app.tools.builtin.shell import (
     _build_argv,
     _run_shell,
 )
-from app.tools.registry import ToolExecutionError, ToolRegistry
+from app.tools.registry import ProcessFailure, ToolExecutionError, ToolRegistry
 from app.util.process import decode_process_output
 
 
@@ -57,16 +57,14 @@ def test_run_shell_success_includes_stdout_and_exit_code(monkeypatch, tmp_path):
     assert captured["timeout"] == DEFAULT_TIMEOUT
 
 
-def test_run_shell_includes_stderr_on_failure(monkeypatch, tmp_path):
+def test_run_shell_includes_stderr_on_nonzero_exit(monkeypatch, tmp_path):
     monkeypatch.setenv("WORKSPACE_ROOT", str(tmp_path))
 
     def fake_run(*args, **kwargs):
         return _make_completed(stdout="", stderr="bash: nope: command not found", returncode=127)
 
     monkeypatch.setattr(subprocess, "run", fake_run)
-    with pytest.raises(ToolExecutionError) as exc:
-        _run_shell({"command": "nope"})
-    out = str(exc.value)
+    out = _run_shell({"command": "nope"})
 
     assert "[stderr]" in out
     assert "command not found" in out
@@ -87,9 +85,12 @@ def test_windows_shell_decodes_chinese_output(monkeypatch, tmp_path, timed_out):
         return subprocess.CompletedProcess(argv, 1, stdout, stderr)
 
     monkeypatch.setattr(subprocess, "run", fake_run)
-    with pytest.raises(ToolExecutionError) as exc:
-        _run_shell({"command": "git log -6 --oneline; gh --version; wsl --list --quiet"})
-    output = str(exc.value)
+    if timed_out:
+        with pytest.raises(ToolExecutionError) as exc:
+            _run_shell({"command": "git log -6 --oneline; gh --version; wsl --list --quiet"})
+        output = str(exc.value)
+    else:
+        output = _run_shell({"command": "git log -6 --oneline; gh --version; wsl --list --quiet"})
     assert "完善上下文压缩与恢复" in output
     assert "命令未找到" in output
     assert "请先安装 WSL" in output
@@ -186,6 +187,8 @@ def test_run_shell_timeout_kills_command(monkeypatch, tmp_path):
     out = str(exc.value)
     assert out.startswith("timeout:")
     assert "30s" in out
+    # 超时是进程异常:executor 据此结束任务,而不是再跑一轮模型。
+    assert isinstance(exc.value, ProcessFailure)
 
 
 def test_timeout_keeps_bounded_partial_output(monkeypatch, tmp_path):

@@ -9,8 +9,9 @@ OUTPUT_TOKEN_LIMIT_SCHEMA = {"type": "integer", "minimum": 128, "maximum": TOOL_
                              "description": "本次输出的估算 token 预算。状态和续读提示单独保留。"}
 
 
-def fits_output(text: str, max_chars: int = TOOL_OUTPUT_MAX_CHARS) -> bool:
-    return len(text) <= max_chars and estimate_tokens(text) <= TOOL_OUTPUT_MAX_TOKENS
+def fits_output(text: str, max_chars: int = TOOL_OUTPUT_MAX_CHARS, *,
+                max_tokens: int = TOOL_OUTPUT_MAX_TOKENS) -> bool:
+    return len(text) <= max_chars and estimate_tokens(text) <= max_tokens
 
 
 def fit_prefix(text: str, fits) -> str:

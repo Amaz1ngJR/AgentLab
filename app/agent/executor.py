@@ -388,11 +388,17 @@ class Executor:
                 continue
 
             t0 = time.monotonic()
-            output, is_error = batch.execute(
+            outcome = batch.execute(
                 call,
                 approved_action=approval_action,
                 cancel=cancel,
             )
+            output, is_error = outcome
+            # Only a process anomaly (timeout, failed spawn, dead PTY) ends the
+            # task. Ordinary tool errors — bad arguments, missing paths, refused
+            # scope, a non-zero exit already reported as text — go back to the
+            # model, which can correct within its remaining budget.
+            process_failure = getattr(outcome, "fatal", False)
             # 进入对话历史前截断超大输出(根治"单条大结果撑爆窗口")。
             # 截断后再发事件 / 入 messages,保证历史里的副本是有界的。
             output = batch.limit_output(call, output, is_error)
@@ -410,9 +416,10 @@ class Executor:
                 tool_call_id=call.id,
                 elapsed_seconds=batch.elapsed(call, time.monotonic() - t0),
             ))
-            # 工具执行出错 -> 任务失败。先补齐 tool_result 配对,再返回,
-            # 否则 assistant 的 tool_use 悬空,Replanner 重试时 provider 报错。
-            if is_error and not guard.auto_execute:
+            # 进程异常(超时/启动失败/PTY 断开)让任务失败。先补齐 tool_result
+            # 配对，再返回，否则 assistant 的 tool_use 悬空，Replanner 重试时
+            # provider 报错。普通工具错误只回灌给模型，任务在剩余预算内继续。
+            if process_failure and not guard.auto_execute:
                 tool_results.append(ToolResult(
                     tool_call_id=call.id, output=output, is_error=is_error,
                 ))

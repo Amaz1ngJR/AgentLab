@@ -22,7 +22,7 @@ from __future__ import annotations
 
 import os
 import sys
-from typing import Optional, TypeVar
+from typing import TYPE_CHECKING, Optional, TypeVar
 
 from prompt_toolkit.application import Application
 from prompt_toolkit.formatted_text import FormattedText
@@ -33,6 +33,9 @@ from prompt_toolkit.layout.controls import FormattedTextControl
 from prompt_toolkit.styles import Style
 
 from app.util.text import display_width, truncate_to_width
+
+if TYPE_CHECKING:
+    from app.agent.cancel import CancelToken
 
 T = TypeVar("T")
 
@@ -135,6 +138,7 @@ def select_menu(
     header_lines: Optional[list[str]] = None,
     title: str = "Do you want to proceed?",
     footer: str = "↑↓ 移动 · Enter 确认 · 1-9 快捷键 · Esc 取消",
+    cancel: CancelToken | None = None,
 ) -> Optional[T]:
     """显示一个方向键菜单,返回选中的 value;用户取消时返回 None。
 
@@ -144,6 +148,7 @@ def select_menu(
                       可以是多行,纯灰色,只用于上下文展示
       title         - 选项上方的提问句
       footer        - 选项下方的键位提示
+      cancel        - 可选取消令牌；取消时关闭菜单并返回 None
 
     长内容处理:
       header 可能很长(几十行的 shell 命令)。整块菜单一旦超过终端高度,
@@ -152,14 +157,18 @@ def select_menu(
       (永远可见)，header 只拿剩下的行数做可滚动视口：内容一行不删，看不全的
       用 Ctrl+U / Ctrl+D(或 PgUp/PgDn)滚。
 
-    在非 TTY 环境下退化:打印选项后从 stdin 读一行,接受 y/n 简化输入。
+    非 TTY(管道 / 重定向)时从 stdin 读一行数字作为简化输入。这条路径读行期间
+    无法被取消令牌打断，只在读之前和读之后各检查一次；取消令牌的即时关闭
+    只在 TTY 的菜单事件循环里生效。
     """
-    if not choices:
+    if not choices or (cancel is not None and cancel.cancelled):
         return None
 
-    # 非 TTY (管道 / 重定向):走 input() 简化路径,避免 prompt_toolkit 抛错
+    # Without a TTY there are no key events for the app loop, and prompt_toolkit
+    # may raise or hang on a pipe. A blocking line read is the predictable choice.
     if not sys.stdout.isatty() or not sys.stdin.isatty():
-        return _select_menu_fallback(choices, header_lines, title)
+        result = _select_menu_fallback(choices, header_lines, title)
+        return None if cancel is not None and cancel.cancelled else result
 
     # 最右侧留一列，避免部分终端在写满最后一列时自行再换一行。
     content_width = max(10, _get_terminal_width() - 1)
@@ -313,9 +322,30 @@ def select_menu(
     # 绑定到 composer,event.app.exit() 退的是 composer,菜单自己永远不退出。
     from prompt_toolkit.application.current import create_app_session
     with foreground_stdin(), create_app_session():
-        app.run()
+        if cancel is None:
+            app.run()
+        else:
+            unsubscribe = None
 
-    if state["cancelled"]:
+            def register_cancel():
+                nonlocal unsubscribe
+                loop = app.loop
+
+                def exit_menu():
+                    if not app.is_done:
+                        app.exit()
+
+                unsubscribe = cancel.add_callback(lambda: loop.call_soon_threadsafe(exit_menu))
+
+            try:
+                app.run(pre_run=register_cancel)
+            except EOFError:
+                return None
+            finally:
+                if unsubscribe is not None:
+                    unsubscribe()
+
+    if state["cancelled"] or (cancel is not None and cancel.cancelled):
         return None
     return state["result"]
 

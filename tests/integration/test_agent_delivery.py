@@ -34,6 +34,56 @@ def spawn_isolated(manager, *args, **kwargs):
     return manager.spawn(*args, workspace_mode="worktree", **kwargs)
 
 
+@pytest.mark.parametrize("replacement_delivery,scope,accepted", [
+    ("integrated", ["child.txt"], True),
+    ("integrated", ["child.txt", "extra.txt"], True),
+    ("applied_unverified", ["child.txt"], False),
+    ("integrated", ["other.txt"], False),
+])
+def test_close_links_failed_writer_to_verified_replacement(git_repo, replacement_delivery, scope, accepted):
+    from dataclasses import asdict
+
+    from app.agent.agent_manager import DelegationRegistry
+    from app.agent.subagents import SubagentSpec
+
+    def record(sid, status, delivery, started, paths, files):
+        return {
+            "child_run_id": sid, "parent_run_id": "parent", "parent_workspace": str(git_repo),
+            "started_at": started, "finished_at": started + 1,
+            "execution_status": status, "delivery_status": delivery, "changed_files": files,
+            "metrics": {"shared_artifact": {}},
+            "spec": asdict(SubagentSpec(sid, "write test", role="executor", read_only=False,
+                                       workspace_mode="shared", file_scope=paths)),
+        }
+
+    manager = make_manager(git_repo)
+    restored = make_manager(git_repo)
+    try:
+        manager.restore_results([
+            record("old", "budget_exhausted", "no_changes", 1, ["child.txt"], []),
+            record("new", "succeeded", replacement_delivery, 3, scope, scope),
+        ], restore_budget=False)
+        tools = DelegationRegistry(manager.tools, manager)
+        assert "old: budget_exhausted/no_changes" in manager.unresolved()
+        messages = []
+        manager.settle_before_final(messages)
+        assert any('"old": ["new"]' in message["content"] for message in messages) is accepted
+
+        result, error = tools.execute("close_agent", {"sid": "old", "replaced_by": "new"})
+        assert error is not accepted
+        if accepted:
+            assert json.loads(result)["superseded_by"] == "new"
+            assert manager.unresolved() == []
+            restored.restore_results(manager.records(), restore_budget=False)
+            assert restored.unresolved() == []
+        else:
+            assert manager.snapshot("old")["superseded_by"] is None
+        assert manager.snapshot("old")["execution_status"] == "budget_exhausted"
+    finally:
+        manager.finish()
+        restored.finish()
+
+
 @pytest.mark.parametrize(("phase", "external"), [
     ("verification", False), ("integration", False), ("verification", True),
 ])
@@ -476,7 +526,9 @@ def test_pending_delivery_does_not_block_approved_external_reads(git_repo):
             # "致命错误：不是 git 仓库"），CI/本机 locale 不同就会假失败。
             # 这里只关心"确实执行了 git 并失败"，以及在 shell 未获批准时会出现的
             # 投递锁提示没有出现。
-            assert error
+            from app.tools.builtin.shell import reported_exit_code
+            assert not error
+            assert reported_exit_code(output) not in {None, 0}
             lowered = output.lower()
             assert "not a git repository" in lowered or "不是 git 仓库" in output
             assert "pending delivery" not in lowered and "待投递" not in output
@@ -484,11 +536,12 @@ def test_pending_delivery_does_not_block_approved_external_reads(git_repo):
         m.finish()
 
 
-def test_running_and_cancelling_writer_still_blocks_shell_but_not_external_reads(git_repo, monkeypatch):
+def test_running_and_cancelling_writer_blocks_commands_but_not_reads_or_polling(git_repo, monkeypatch):
     from app.agent.agent_manager import DelegationRegistry
     from app.agent.subagent_runtime import SubagentRuntimeFactory
     from app.agent.subagents import SubagentResult
     from app.config.loader import use_workspace_root
+    from app.tools.registry import Tool
     entered, release = threading.Event(), threading.Event()
 
     def wait_for_release(self, spec, workspace, cancel):
@@ -500,6 +553,8 @@ def test_running_and_cancelling_writer_still_blocks_shell_but_not_external_reads
     external = git_repo.parent / (git_repo.name + "-external.txt")
     external.write_text("outside evidence")
     m = make_manager(git_repo)
+    for name in ("exec_command", "terminal_open", "terminal_send", "write_stdin"):
+        m.tools.register(Tool(name, "stub terminal tool", {}, lambda _: "terminal tool executed"))
     try:
         sid = spawn_isolated(m, "create", role="executor", file_scope=["child.txt"])["child_run_id"]
         assert entered.wait(2)
@@ -508,9 +563,21 @@ def test_running_and_cancelling_writer_still_blocks_shell_but_not_external_reads
             for cancelling in (False, True):
                 if cancelling:
                     m.close(sid)
-                output, error = tools.execute("shell", {"command": "git status --short"},
-                                              approved_action="shell")
-                assert error and "still running or cancelling" in output
+                for name, args in (
+                    ("shell", {"command": "git status --short"}),
+                    ("exec_command", {"command": "git status --short"}),
+                    ("terminal_open", {"command": "git status --short"}),
+                    ("terminal_send", {"session_id": "term", "input": ""}),
+                    ("terminal_send", {"session_id": "term", "input": "pwd", "enter": False}),
+                    ("write_stdin", {"session_id": "term", "chars": "pwd\n"}),
+                ):
+                    output, error = tools.execute(name, args, approved_action=name)
+                    assert error and "still running or cancelling" in output, name
+                for name, args in (
+                    ("write_stdin", {"session_id": "term"}),
+                    ("terminal_send", {"session_id": "term", "enter": False}),
+                ):
+                    assert tools.execute(name, args, approved_action=name) == ("terminal tool executed", False)
                 output, error = tools.execute("write_file", {"path": "child.txt", "content": "unsafe"},
                                               approved_action="write_file")
                 assert error and "reserved" in output
@@ -523,6 +590,8 @@ def test_running_and_cancelling_writer_still_blocks_shell_but_not_external_reads
             output, error = tools.execute("shell", {"command": "git status --short"},
                                           approved_action="shell")
             assert not error, output
+            assert tools.execute("exec_command", {"command": "git status --short"},
+                                 approved_action="exec_command") == ("terminal tool executed", False)
             assert not tools.execute("write_file", {"path": "child.txt", "content": "after stop"},
                                      approved_action="write_file")[1]
     finally:

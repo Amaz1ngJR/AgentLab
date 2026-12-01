@@ -59,6 +59,48 @@ def _composer_like_app(pipe):
     )
 
 
+def test_cancelling_child_closes_open_approval_menu(fake_tty):
+    from queue import Queue
+
+    from app.agent.approval import InteractivePolicy
+    from app.agent.approval_broker import ApprovalBroker, BrokerApprovalPolicy
+    from app.agent.cancel import CancelToken
+    from app.agent.child_approval import PendingChildApproval, service_child_approvals
+    from app.tools.builtin.shell import SHELL
+
+    broker = ApprovalBroker(default_timeout=None)
+    cancel = CancelToken()
+    requests = Queue()
+    request = PendingChildApproval(BrokerApprovalPolicy(broker, fallback=InteractivePolicy()),
+                                   SHELL, "shell", {"command": "pwd"}, cancel)
+    requests.put(request)
+    menu_ready = threading.Event()
+
+    class _Probe(menu_module.Application):
+        def run(self, pre_run=None):
+            def ready():
+                if pre_run is not None:
+                    pre_run()
+                menu_ready.set()
+
+            return super().run(pre_run=ready)
+
+    with create_pipe_input() as pipe, create_app_session(input=pipe, output=DummyOutput()), \
+         patch.object(menu_module, "Application", _Probe):
+        owner = threading.Thread(target=copy_context().run, args=(service_child_approvals, requests), daemon=True)
+        owner.start()
+        try:
+            assert menu_ready.wait(5), "approval menu did not open"
+            cancel.cancel("child stopped")
+            assert request.done.wait(5), "approval menu did not close without input"
+            assert request.result.cancelled and not request.result.approved
+            assert broker.pending() == []
+        finally:
+            pipe.close()
+            broker.close()
+            owner.join(2)
+
+
 def test_menu_runs_in_a_separate_app_session(fake_tty):
     """菜单运行期间持有独立 AppSession,退出后恢复调用方会话。"""
     from prompt_toolkit.application.current import set_app

@@ -121,6 +121,16 @@ def _explode_tool() -> Tool:
     return t
 
 
+def _process_failure_tool() -> Tool:
+    from app.tools.registry import ProcessFailure
+
+    return Tool(
+        name="slow", description="times out",
+        input_schema={"type": "object", "properties": {}},
+        executor=lambda a: (_ for _ in ()).throw(ProcessFailure("timeout: command exceeded 30s")),
+    )
+
+
 def _registry(*tools: Tool) -> ToolRegistry:
     reg = ToolRegistry()
     for t in tools:
@@ -288,12 +298,25 @@ def test_executor_runs_tool_then_completes():
     assert out.model_rounds == 2
 
 
-def test_executor_tool_error_marks_failed():
-    router = FakeRouter([_resp_tool("c1", "explode", {})])
+def test_executor_ordinary_tool_error_returns_to_the_model():
+    """普通工具错误(参数、路径、越界)不是任务失败:回灌给模型,由它纠正。"""
+    router = FakeRouter([_resp_tool("c1", "explode", {}), _resp_text("已看到错误并说明")])
     ex = Executor(router, _registry(_explode_tool()))
-    out = ex.run_task(Task("t1", "boom"), [], system="", max_steps=4)
+    messages: list[dict] = []
+    out = ex.run_task(Task("t1", "boom"), messages, system="", max_steps=4)
+    assert out.status == COMPLETED
+    assert "intentional failure" in json.dumps(messages)
+    assert len(router.calls) == 2
+
+
+def test_executor_process_failure_marks_failed():
+    """超时/进程异常无法靠再跑一轮模型解决,任务直接失败。"""
+    router = FakeRouter([_resp_tool("c1", "slow", {})])
+    ex = Executor(router, _registry(_process_failure_tool()))
+    out = ex.run_task(Task("t1", "run slow"), [], system="", max_steps=4)
     assert out.status == FAILED
-    assert "explode" in out.error
+    assert "slow" in out.error
+    assert "timeout" in out.error
 
 
 def test_executor_denied_marks_blocked():
@@ -425,15 +448,15 @@ def test_orchestrator_initial_plan_and_complete():
 
 
 def test_orchestrator_replans_after_tool_failure():
-    """工具失败 -> 任务 failed -> Replanner 追加补救任务 -> 补救任务完成。"""
+    """进程异常 -> 任务 failed -> Replanner 追加补救任务 -> 补救任务完成。"""
     router = FakeRouter([
         _plan_json({"id": "t1", "content": "跑工具", "dependencies": []}),
-        _resp_tool("c1", "explode", {}),  # t1 执行:工具炸了 -> failed
+        _resp_tool("c1", "slow", {}),  # t1 执行:命令超时 -> failed
         _resp_tool("c2", "echo", {"msg": "recovered"}),
         _resp_text("补救完成"),
     ])
     log: list[RunEvent] = []
-    orch = Orchestrator(router, _registry(_explode_tool(), _echo_tool()), on_event=_collect(log))
+    orch = Orchestrator(router, _registry(_process_failure_tool(), _echo_tool()), on_event=_collect(log))
     orch.run("跑个会失败的工具")
     snap = orch.store.snapshot()
     statuses = {t["id"]: t["status"] for t in snap}
@@ -484,17 +507,17 @@ def test_orchestrator_second_run_clears_tasks():
 
 def test_orchestrator_resume_keeps_tasks_and_resets_failed():
     """resume=True 不清空旧任务,把 failed 重置为 pending 继续推进。"""
-    # 第一轮:t1 工具炸了 -> failed -> 补救任务也炸 -> 仍有未完成任务
+    # 第一轮:t1 进程异常 -> failed -> 补救任务也失败 -> 仍有未完成任务
     router = FakeRouter([
         _plan_json(
             {"id": "t1", "content": "会失败的任务", "dependencies": []},
             {"id": "t2", "content": "依赖 t1", "dependencies": ["t1"]},
         ),
-        _resp_tool("c1", "explode", {}),  # t1 执行炸了 -> failed
+        _resp_tool("c1", "slow", {}),  # t1 执行超时 -> failed
         _resp_text("补救后说明"),          # 补救任务
-        _resp_tool("c2", "explode", {}),  # 补救任务也炸
+        _resp_tool("c2", "slow", {}),  # 补救任务也失败
     ])
-    orch = Orchestrator(router, _registry(_explode_tool()), max_steps=4)
+    orch = Orchestrator(router, _registry(_process_failure_tool()), max_steps=4)
     orch.run("目标")
     # 第一轮后应有失败/未完成任务
     snap1 = orch.store.snapshot()
@@ -716,12 +739,12 @@ def test_executor_cancel_mid_tool_loop_pairs_tool_use():
 
 
 def test_executor_tool_error_pairs_tool_use():
-    """工具出错早返回:同一轮里其它 tool_use 也要补配对,不留悬空。"""
-    # 第一个工具炸,第二个 echo 来不及执行 → 都要有 tool_result
-    router = FakeRouter([_multi_tool_resp(("c1", "explode", {}),
+    """进程异常早返回:同一轮里其它 tool_use 也要补配对,不留悬空。"""
+    # 第一个工具进程异常,第二个 echo 来不及执行 → 都要有 tool_result
+    router = FakeRouter([_multi_tool_resp(("c1", "slow", {}),
                                           ("c2", "echo", {"msg": "b"}))])
-    ex = Executor(router, _registry(_explode_tool(), _echo_tool()))
+    ex = Executor(router, _registry(_process_failure_tool(), _echo_tool()))
     messages: list[dict] = []
-    out = ex.run_task(Task("t1", "炸+回显"), messages, system="", max_steps=4)
+    out = ex.run_task(Task("t1", "slow+回显"), messages, system="", max_steps=4)
     assert out.status == FAILED
     _assert_tools_paired(messages)

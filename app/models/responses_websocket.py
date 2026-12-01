@@ -141,6 +141,12 @@ class ResponsesWebSocket:
                 full_context_reason = "settings_changed"
             elif len(inputs) <= len(previous) or inputs[:len(previous)] != previous:
                 full_context_reason = "input_not_appended"
+            elif (isinstance(tool_choice := params.get("tool_choice"), dict)
+                  and tool_choice.get("type") == "allowed_tools"
+                  and any(item.get("type") == "compaction" for item in previous)):
+                # A continuation can lose the additional_tools declarations
+                # from compacted history while still validating tool_choice.
+                full_context_reason = "compacted_tool_history"
             else:
                 payload.update(previous_response_id=response_id, input=inputs[len(previous):])
                 full_context_reason = None

@@ -171,7 +171,8 @@ def test_direct_does_not_reask_or_execute_denied_tool(changed_args):
     assert session.chat("请执行命令") == "已停止"
     assert approvals == [{}]
     assert not executed
-    assert session.last_run_status == "blocked"
+    # A denial is fed back to the model, which may adapt; it does not block the turn.
+    assert session.last_run_status == "completed"
     _assert_tools_paired(session.messages)
 
 
@@ -182,7 +183,7 @@ def test_fallback_plan_preserves_full_goal():
 
 
 @pytest.mark.parametrize("returncode", [1, 127])
-def test_shell_exit_failure_is_error_even_after_truncation(returncode, monkeypatch, tmp_path):
+def test_shell_exit_code_is_reported_even_after_truncation(returncode, monkeypatch, tmp_path):
     import subprocess
     from app.tools.builtin.shell import SHELL
 
@@ -192,7 +193,8 @@ def test_shell_exit_failure_is_error_even_after_truncation(returncode, monkeypat
         a[0], returncode, stdout="x" * 20_000, stderr="test failed",
     ))
     output, error = _registry(SHELL).execute("shell", {"command": "pytest"}, approved_action="shell")
-    assert error
+    # A non-zero exit is a normal result carrying the exit code, not a tool error.
+    assert not error
     assert f"[exit code: {returncode}]" in output
     assert "truncated" in output
 
@@ -213,16 +215,19 @@ def test_shell_timeout_is_error(monkeypatch, tmp_path):
 
 def test_failed_shell_cannot_be_used_as_direct_completion_evidence(monkeypatch, tmp_path):
     import subprocess
-    from app.tools.builtin.shell import SHELL
+    from app.tools.builtin import shell
 
     monkeypatch.setenv("WORKSPACE_ROOT", str(tmp_path))
-    monkeypatch.setattr(subprocess, "run", lambda *a, **kw: subprocess.CompletedProcess(
+    monkeypatch.setattr(shell, "run_process", lambda *a, **kw: subprocess.CompletedProcess(
         a[0], 1, stdout="", stderr="test failed",
     ))
     session = AgentSession(FakeRouter([
         _resp_tool("c1", "shell", {"command": "pytest"}),
-        _resp_text("测试通过"), _resp_text("测试通过"),
-    ]), _registry(SHELL), max_steps=4)
-    with pytest.raises(RuntimeError):
-        session.chat("运行测试")
-    assert session.last_run_status == "failed"
+        _resp_text("测试通过"),
+    ]), _registry(shell.SHELL), max_steps=4)
+    result = session.chat("运行测试")
+    # The exit code is reported as a fact next to the model's text instead of
+    # replacing it; the model's claim and the failure stay visible together.
+    assert "测试通过" in result
+    assert "命令退出码为 1" in result
+    assert session.last_run_status == "completed"

@@ -1065,11 +1065,22 @@ def _reset_shell_snapshot() -> None:
     _SHELL_TARGETS.clear()
 
 
+def _tool_result_failed(ev) -> bool:
+    """展示层的失败判定：shell 非零退出是正常工具结果，但对用户仍应显示为失败。"""
+    if ev.tool_error:
+        return True
+    if ev.tool_name != "shell":
+        return False
+    from app.tools.builtin.shell import reported_exit_code
+    return reported_exit_code(ev.tool_output or "") not in (None, 0)
+
+
 def _print_tool_result(ev) -> None:
     from app.util.tool_display import render_tool_result
+    failed = _tool_result_failed(ev)
     block = render_tool_result(ev.tool_name, ev.tool_input, ev.tool_output,
-          error=ev.tool_error, elapsed=ev.elapsed_seconds, width=min(_term_width(), 120))
-    block = block.replace("●", _colorize("●", _ANSI_RED if ev.tool_error else _ANSI_GREEN), 1)
+          error=failed, elapsed=ev.elapsed_seconds, width=min(_term_width(), 120))
+    block = block.replace("●", _colorize("●", _ANSI_RED if failed else _ANSI_GREEN), 1)
     print(block, flush=True)
 
 
@@ -2188,6 +2199,11 @@ def _build_session(auto_approve: bool, profile: str | None) -> RuntimeService:
         reg = ToolRegistry(audit_sink=_persist_tool_audit)
         for t in default_tools():
             reg.register(t)
+        # 按会话绑定的工具都需要实例(存储、任务清单、Skill 目录),所以在这里
+        # 注册而不是 default_tools()。这里是唯一构造 AgentSession 的入口;
+        # RuntimeService 只包装 SessionRouter,新增前端请复用本工厂,别另建注册表。
+        from app.tools.builtin.request_stats import make_request_stats_tool
+        reg.register(make_request_stats_tool(storage, session_id))
         reg.register(make_todo_write_tool(task_store))
         reg.register(make_load_skill_tool(skill_catalog, agent_profile.skills))
         # 交互式终端会话:每个 session 一个 PtySessionManager(子进程随会话生死),

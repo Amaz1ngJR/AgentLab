@@ -96,3 +96,18 @@ def test_read_only_shell_has_no_no_changes_noise(monkeypatch, capsys):
     monkeypatch.setattr(diff, "diff_snapshots", lambda before, after: [])
     cli._render_shell_diff()
     assert capsys.readouterr().out == ""
+
+
+@pytest.mark.parametrize(("output", "failed"), [
+    ("ok\n[exit code: 0]", False),
+    ("boom\n[exit code: 2]", True),
+])
+def test_shell_nonzero_exit_is_displayed_as_failure(output, failed, monkeypatch, capsys):
+    """shell 非零退出不再是工具错误，但展示层仍要标成失败。"""
+    from app import cli
+    from app.agent.runtime import TurnEvent
+    monkeypatch.setattr(cli, "_render_shell_diff", lambda: None)
+    cli._print_event(TurnEvent(kind="tool_result", tool_name="shell",
+                               tool_input={"command": "make test"}, tool_output=output))
+    text = capsys.readouterr().out
+    assert ("ERR · " in text) is failed

@@ -11,12 +11,32 @@
 from __future__ import annotations
 
 import json
+from contextlib import contextmanager
+from contextvars import ContextVar
 from typing import TYPE_CHECKING, Any, Optional, Protocol
 
+from app.agent.cancel import CancelToken
 from app.agent.exec_policy import CommandAnalysis, SessionExecPolicy, analyze_command
 
 if TYPE_CHECKING:
     from app.tools.registry import ToolDescriptor
+
+
+_approval_cancel: ContextVar[CancelToken | None] = ContextVar("approval_cancel", default=None)
+
+
+def current_approval_cancel() -> CancelToken | None:
+    return _approval_cancel.get()
+
+
+@contextmanager
+def use_approval_cancel(cancel: CancelToken):
+    """Bind cancellation across policy adapters without changing third-party policies."""
+    token = _approval_cancel.set(cancel)
+    try:
+        yield
+    finally:
+        _approval_cancel.reset(token)
 
 
 class ApprovalResult:
@@ -408,6 +428,7 @@ class InteractivePolicy:
             choices=choices,
             header_lines=header_lines,
             title="是否允许执行?",
+            cancel=current_approval_cancel(),
         )
 
         if result == "yes":

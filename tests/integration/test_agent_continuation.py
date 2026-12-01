@@ -85,6 +85,33 @@ def test_readonly_budget_exhaustion_stops_gating_parent_after_delivery(tmp_path)
         m.finish()
 
 
+@pytest.mark.parametrize("status", ["failed", "cancelled"])
+@pytest.mark.parametrize("resume", [False, True])
+def test_prior_delivered_readonly_failure_does_not_block_parent(tmp_path, status, resume):
+    from dataclasses import asdict
+
+    from app.agent.runtime import AgentSession
+    from app.agent.subagent_runtime import SubagentSpec
+    from app.config.loader import use_workspace_root
+    from tests.support.delegation import registry
+
+    session = AgentSession(ForkRouter([response("已通过本地审计确认用量")]), registry(),
+                           delegation_policy="explicit")
+    session.messages = [{"role": "user", "content": "排查缓存"}]
+    session.child_records = [{
+        "child_run_id": "old-child", "parent_run_id": "old-run",
+        "parent_workspace": str(tmp_path.resolve()), "delegation_allowed": True,
+        "execution_status": status, "delivery_status": "none",
+        "delivery_receipt": {"parent_run_id": "old-run", "result_id": "old-child", "revision": 1},
+        "spec": asdict(SubagentSpec("old-child", "检查审计", role="research", read_only=True)),
+    }]
+
+    with use_workspace_root(tmp_path):
+        assert session.chat("继续", resume=resume) == "已通过本地审计确认用量"
+    assert session.last_run_status == "completed"
+    assert session.child_records[0]["execution_status"] == status
+
+
 @pytest.mark.parametrize(("read_only", "resume", "expected_status"), [
     (True, False, "completed"),
     (True, True, "completed"),

@@ -62,12 +62,7 @@ _APPROVAL_REQUIRED_RISKS = TOOL_RISKS - {"read"}
 # MCP)一律常驻:少暴露一个 shell 会让模型改用它唯一看得见的动作工具去开网页,
 # 代价远高于多暴露一个本地工具。
 _GATED_TOOL_NAMES = frozenset({"web_search", "web_fetch"})
-_COMMAND_SESSION_TOOLS = frozenset({"exec_command", "write_stdin"})
 _IMAGE_HINTS = ("图片", "截图", "图像", "渲染", "界面", "image", "screenshot", "render", ".png", ".jpg", ".webp", ".gif")
-_COMMAND_SESSION_HINTS = (
-    "命令", "终端", "编译", "构建", "运行测试", "跑测试", "下载", "安装", "启动", "进程", "日志",
-    "exec_command", "write_stdin", "command", "terminal", "build", "run tests", "download", "install", "process",
-)
 
 # 命中即暴露 web_search/web_fetch。刻意不含"文档""搜索""web"——它们在普通写码
 # 请求里太常见("搜索这个函数""看下文档""web server"),会把本地任务推上公网。
@@ -84,6 +79,37 @@ _BROWSER_HINTS = (
 
 class ToolExecutionError(Exception):
     """executor 可抛出的预期工具错误,消息会原样回传给模型。"""
+
+
+class ProcessFailure(ToolExecutionError):
+    """The command itself did not run or did not finish: a timeout, a failed
+    spawn, or a dead PTY.
+
+    Every other tool error is actionable feedback for the model (bad path, bad
+    arguments, refused scope). A process failure is not something another
+    model round can fix, so the executor fails the task instead of looping.
+    """
+
+
+class ToolOutcome(tuple):
+    """(output, is_error) plus whether the failure was a process anomaly.
+
+    Stays a 2-tuple, so unpacking, indexing and comparison keep working; only
+    the executor reads `fatal` to decide whether the task can continue.
+    """
+
+    def __new__(cls, output: str, is_error: bool, *, fatal: bool = False):
+        outcome = super().__new__(cls, (output, is_error))
+        outcome.fatal = fatal
+        return outcome
+
+    @property
+    def output(self) -> str:
+        return self[0]
+
+    @property
+    def is_error(self) -> bool:
+        return self[1]
 
 
 def _clip(text: str, limit: int = 500) -> str:
@@ -350,16 +376,16 @@ class ToolRegistry:
         mode: str = "direct",
         include: Iterable[str] | None = None,
     ) -> list[dict[str, Any]]:
-        """按任务文本选择工具集合，按需提供浏览器、联网和命令会话工具。
+        """按任务文本选择工具集合，按需提供浏览器、联网和图像工具。
 
         mode 保留给调用方标注阶段，当前不再用它增删本地工具——任务文本无法可靠
         预测模型中途需要什么(问"看下当前改动"也要 shell 跑 git diff)。
         """
         text = (task or "").lower()
-        # 常驻已有本地能力；新的命令会话工具按需成对提供。
+        # 本地命令工具常驻，包括会话启动和后续输入。
         selected = {
             tool.name for tool in self._tools.values()
-            if tool.name not in _GATED_TOOL_NAMES and tool.name not in _COMMAND_SESSION_TOOLS
+            if tool.name not in _GATED_TOOL_NAMES
             and tool.name != "view_image" and tool.target_type != "browser"
         }
         if any(word in text for word in _WEB_HINTS):
@@ -374,8 +400,6 @@ class ToolRegistry:
         selected.update(self._used_tools)
         if include is not None:
             selected.update(include)
-        if selected & _COMMAND_SESSION_TOOLS or any(word in text for word in _COMMAND_SESSION_HINTS):
-            selected.update(_COMMAND_SESSION_TOOLS)
         if any(word in text for word in _IMAGE_HINTS):
             selected.add("view_image")
         return self.schemas(include=selected)
@@ -493,11 +517,13 @@ class ToolRegistry:
         *,
         approved_action: Optional[str] = None,
         cancel: Optional[CancelToken] = None,
-    ) -> tuple[str, bool]:
-        """执行指定工具,返回 (结果文本, 是否出错)。
+    ) -> ToolOutcome:
+        """执行指定工具,返回 (结果文本, 是否出错) 及失败类别。
 
         出错时不抛异常,而是把错误信息作为结果文本返回给模型,
         让模型看到错误后自行决定下一步(重试、换方案或告知用户)。
+        返回值仍是可解包的二元组;`fatal` 标出超时/进程异常这类无法靠
+        再来一轮模型调用解决的失败。
 
         approved_action 只能由 Runtime/Executor 在 ApprovalPolicy 放行后传入。
         Registry 会再次核对工具本次实际需要的动作，阻止绕过上层审批直接执行。
@@ -505,7 +531,7 @@ class ToolRegistry:
         started = time.monotonic()
         tool = self._tools.get(name)
         if tool is None:
-            return f"unknown tool: {name}", True
+            return ToolOutcome(f"unknown tool: {name}", True)
         # 记在审批之前:即使这次被拦下,历史里也已经有了对应的 tool_use。
         self._used_tools.add(tool.name)
         validation_error = tool.validate_arguments(args)
@@ -515,7 +541,7 @@ class ToolRegistry:
                 approval_action=None, outcome="invalid_arguments", is_error=True,
                 elapsed_seconds=time.monotonic() - started,
             )
-            return validation_error, True
+            return ToolOutcome(validation_error, True)
         required_action = tool.approval_action(args)
         if required_action is not None and approved_action != required_action:
             result = f"approval required: {required_action}"
@@ -528,12 +554,13 @@ class ToolRegistry:
                 is_error=True,
                 elapsed_seconds=time.monotonic() - started,
             )
-            return result, True
+            return ToolOutcome(result, True)
 
         if cancel is not None:
             cancel.raise_if_cancelled()
         approval_token = _approved_action.set(approved_action)
         cancel_context = _cancel_token.set(cancel)
+        fatal = False
         try:
             # These builtins only read external data. A blocked DNS/HTTP request
             # must not hold up turn cancellation; writes still finish cooperatively.
@@ -561,6 +588,7 @@ class ToolRegistry:
         except ToolExecutionError as exc:
             result = str(exc)
             is_error = True
+            fatal = isinstance(exc, ProcessFailure)
         except Exception as exc:
             result = f"{type(exc).__name__}: {exc}"
             is_error = True
@@ -576,4 +604,4 @@ class ToolRegistry:
             is_error=is_error,
             elapsed_seconds=time.monotonic() - started,
         )
-        return result, is_error
+        return ToolOutcome(result, is_error, fatal=fatal)

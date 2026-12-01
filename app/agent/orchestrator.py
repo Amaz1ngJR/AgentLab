@@ -623,6 +623,14 @@ class Orchestrator:
 
         # ── 3. 收尾 ──────────────────────────────────────────────────────────
         snapshot = self.store.snapshot()
+        terminal_execution = getattr(self._tools, "terminal_execution", None)
+        if terminal_execution is not None and (problem := terminal_execution.completion_error()):
+            # Keep the model's analysis; the bracket marks what is missing.
+            self.last_run_status = "blocked"
+            self.last_run_error = problem
+            text = f"{last_text}\n\n[未完成] {problem}" if last_text else problem
+            self._emit(RunEvent(kind=events.RUN_FAILED, text=text, payload={"tasks": snapshot}))
+            return text
         if self.store.is_stalled():
             self.last_run_status = "blocked"
             delivery_blocked = manager is not None and bool(manager.pending_adoptions())
@@ -660,6 +668,11 @@ class Orchestrator:
             self._emit(RunEvent(kind=events.RUN_FAILED, text=self.last_run_error,
                                 payload={"tasks": snapshot}))
             return (last_text + "\n" + self.last_run_error).strip()
+        notice = terminal_execution.completion_notice() if terminal_execution is not None else None
+        if notice:
+            # Denials and non-zero exits are facts appended to the answer;
+            # they must not replace the model's own conclusion.
+            last_text = f"{last_text}\n\n[{notice}]" if last_text else f"[{notice}]"
         self.last_run_status = "completed"
         self.last_run_error = ""
         self._emit(RunEvent(kind=events.RUN_COMPLETED, text=last_text,

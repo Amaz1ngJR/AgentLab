@@ -21,7 +21,7 @@ from contextlib import nullcontext
 from dataclasses import dataclass, field
 from typing import Any, Callable, Literal
 
-from app.agent.approval import ApprovalPolicy, ApprovalResult, request_tool_approval
+from app.agent.approval import ApprovalPolicy, ApprovalResult, current_approval_cancel, request_tool_approval
 from app.agent.user_questions import QUESTION_ACTION, normalize_answers
 from app.util.subscribers import SubscriberList
 
@@ -268,4 +268,5 @@ class BrokerApprovalPolicy:
             tool=tool,
             timeout=self.timeout,
             resolver=resolver,
+            cancel=current_approval_cancel(),
         )

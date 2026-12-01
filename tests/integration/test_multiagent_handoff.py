@@ -253,5 +253,7 @@ def test_child_retry_limit_zero_does_not_create_internal_retry(tmp_path):
     ])
     result = SubagentRuntimeFactory(llm=router, tools=registry()).delegate(
         SubagentSpec("a", "读取", role="research", read_only=True, retry_limit=0), tmp_path, CancelToken())
+    # 只读子任务不能写:模型会看到错误并在自己的预算内纠正,不新增补救任务。
     assert result.status == "failed"
-    assert len(router.calls) == 2
+    assert "tool not allowed" in json.dumps(router.calls[2]["messages"])
+    assert result.model_rounds <= 4

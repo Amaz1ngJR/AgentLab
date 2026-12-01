@@ -94,3 +94,45 @@ def test_select_menu_routes_to_fallback_when_not_tty():
             title="pick",
         )
     assert result is True
+
+
+def _not_a_tty(mock_stdout, mock_stdin):
+    mock_stdout.isatty.return_value = False
+    mock_stdin.isatty.return_value = False
+
+
+def test_cancellable_menu_reads_a_line_without_a_tty_instead_of_running_the_app_loop():
+    from app.agent.cancel import CancelToken
+
+    with patch("sys.stdout") as mock_stdout, patch("sys.stdin") as mock_stdin, \
+         patch("builtins.input", return_value="2"), \
+         patch("app.util.menu.Application", side_effect=AssertionError("app loop needs a TTY")):
+        _not_a_tty(mock_stdout, mock_stdin)
+        result = select_menu(choices=[("yes", True), ("no", False)], cancel=CancelToken())
+    assert result is False
+
+
+def test_cancelled_token_skips_the_blocking_read_without_a_tty():
+    from app.agent.cancel import CancelToken
+
+    cancel = CancelToken()
+    cancel.cancel("stopped")
+    with patch("sys.stdout") as mock_stdout, patch("sys.stdin") as mock_stdin, \
+         patch("builtins.input", side_effect=AssertionError("must not read stdin")):
+        _not_a_tty(mock_stdout, mock_stdin)
+        assert select_menu(choices=[("yes", True)], cancel=cancel) is None
+
+
+def test_answer_typed_after_cancellation_is_discarded_without_a_tty():
+    from app.agent.cancel import CancelToken
+
+    cancel = CancelToken()
+
+    def answer_after_cancel(prompt):
+        cancel.cancel("stopped")
+        return "1"
+
+    with patch("sys.stdout") as mock_stdout, patch("sys.stdin") as mock_stdin, \
+         patch("builtins.input", side_effect=answer_after_cancel):
+        _not_a_tty(mock_stdout, mock_stdin)
+        assert select_menu(choices=[("yes", True)], cancel=cancel) is None

@@ -4,6 +4,7 @@ from __future__ import annotations
 import pytest
 
 from app.agent.approval import ApprovalResult, AutoApprove, DenyAll
+from app.agent.mode_router import ExecutionMode
 from app.agent.runtime import (
     DEFAULT_SYSTEM_PROMPT,
     DENIED_MESSAGE,
@@ -123,7 +124,13 @@ def test_oauth_commit_message_uses_small_context_and_restores_normal_workflow():
         response("feat: 改善用量"),
     ])
 
-    shell = Tool("shell", "read Git state", {}, lambda _: "pending changes")
+    def read_git_state(_):
+        from app.agent.terminal_execution import record_shell_exit
+
+        record_shell_exit(0)
+        return "pending changes"
+
+    shell = Tool("shell", "read Git state", {}, read_git_state)
     write_file = Tool("write_file", "write content", {}, lambda _: "written")
     model = OAuthRouter([
         ModelResponse("", [ToolCall("write", "write_file", {})], {}, []),
@@ -537,6 +544,412 @@ def test_direct_action_request_requires_structured_tool_call():
     assert "结构化工具接口" in router.calls[1][-1]["content"]
     assert any(event.kind == "tool_call" and event.tool_name == "echo" for event in seen)
     assert not any("历史工具调用" in event.text for event in seen)
+
+
+@pytest.mark.parametrize("task", [
+    "你来操作试一下",
+    "你自己通过conda activate agentlab激活，然后启动agentlab然后复现",
+    "执行测试",
+    "请运行 pytest",
+    "请你继续启动并测试",
+])
+def test_direct_execution_followup_retries_incorrect_terminal_refusal(task):
+    from app.tools.registry import Tool
+
+    router = FakeRouter([
+        _resp_text("当前会话没有可执行终端"),
+        _resp_tool("start", "exec_command", {}),
+        _resp_text("已执行"),
+    ])
+    registry = _registry_with(
+        Tool("exec_command", "Start command", {}, lambda args: '{"status":"exited","exit_code":0}'),
+        Tool("write_stdin", "Continue command", {}, lambda args: "done"),
+    )
+    seen = []
+    session = AgentSession(router, registry, orchestrate=False, on_event=seen.append)
+    assert session.chat(task) == "已执行"
+    assert "exec_command" in router.calls[1][-1]["content"]
+    assert any(event.kind == "tool_call" and event.tool_name == "exec_command" for event in seen)
+    assert not any("当前会话没有可执行终端" in event.text for event in seen)
+
+
+def test_continue_suggests_terminal_action_after_audit_lookup():
+    from app.tools.registry import Tool
+
+    router = FakeRouter([
+        _resp_tool("audit", "read_request_stats", {}),
+        _resp_text("真实复现仍卡在终端权限"),
+        _resp_tool("start", "exec_command", {}),
+        _resp_text("已运行复现"),
+        _resp_text("已核对结果"),
+    ])
+    registry = _registry_with(
+        Tool("read_request_stats", "Read audit", {}, lambda args: "audit"),
+        Tool("exec_command", "Start command", {}, lambda args: '{"status":"exited","exit_code":0}'),
+        Tool("write_stdin", "Continue command", {}, lambda args: "done"),
+    )
+    session = AgentSession(router, registry, orchestrate=False)
+    session.messages = [
+        {"role": "user", "content": "你来操作试一下"},
+        {"role": "assistant", "content": "当前会话没有终端"},
+        {"role": "user", "content": "【本会话的最新记忆】", "_agentlab_memory_context": True},
+        {"role": "user", "content": "继续"},
+    ]
+
+    assert session.chat("继续") == "已运行复现"
+    assert "通过 exec_command 或 shell" in router.calls[2][-1]["content"]
+    assert session.chat("继续") == "已核对结果"
+
+
+@pytest.mark.parametrize("orchestrate", [False, True])
+def test_wording_alone_never_fails_a_turn_that_ran_no_command(orchestrate):
+    from app.agent.events import RUN_COMPLETED, RUN_FAILED
+
+    seen = []
+    router = FakeRouter([
+        *([_plan_json({"id": "t1", "content": "运行测试"})] if orchestrate else []),
+        _resp_tool("read", "echo", {"msg": "旧记录"}),
+        _resp_text("未执行测试，只查看了旧记录"),
+        _resp_text("仍未执行测试，只查看了旧记录"),
+    ])
+    terminal = Tool("exec_command", "Start command", {}, lambda args: '{"status":"exited","exit_code":0}')
+    session = AgentSession(router, _registry_with(_echo_tool(), terminal),
+                           orchestrate=orchestrate, on_run_event=seen.append)
+
+    result = session.chat("请运行测试")
+    # The request's wording is a guess: it buys one reminder and a factual
+    # note, while the status follows what the tools observed.
+    assert "只查看了旧记录" in result
+    assert result.endswith("[本轮未执行任何命令]")
+    assert session.last_run_status == "completed"
+    assert session.execution_mode is (ExecutionMode.TASK if orchestrate else ExecutionMode.DIRECT)
+    assert not any(event.kind == RUN_FAILED for event in seen)
+    if orchestrate:
+        assert any(event.kind == RUN_COMPLETED for event in seen)
+    else:
+        reminders = [call[-1]["content"] for call in router.calls
+                     if isinstance(call[-1].get("content"), str) and "尚无命令退出记录" in call[-1]["content"]]
+        assert len(reminders) == 1
+        assert "若无需执行" in reminders[0]
+
+
+@pytest.mark.parametrize("question", [
+    "运行测试的时候为什么会 OOM？",
+    "run the tests in CI or locally?",
+    "为什么运行测试这么慢",
+])
+def test_question_about_running_is_answered_without_a_reminder(question):
+    router = FakeRouter([_resp_text("因为每个用例都加载了完整数据集")])
+    terminal = Tool("exec_command", "Start command", {}, lambda args: '{"status":"exited","exit_code":0}')
+    session = AgentSession(router, _registry_with(terminal), orchestrate=False)
+
+    assert session.chat(question) == "因为每个用例都加载了完整数据集"
+    assert len(router.calls) == 1
+    assert session.last_run_status == "completed"
+
+
+def test_unrecognized_execution_phrasing_needs_no_pattern():
+    """措辞识别不追求覆盖：没命中时模型照常执行，结果由工具证据决定。"""
+    router = FakeRouter([
+        _resp_tool("start", "exec_command", {"command": "make build"}),
+        _resp_text("构建失败"),
+    ])
+    terminal = Tool("exec_command", "Start command", {}, lambda args: '{"status":"exited","exit_code":2}')
+    session = AgentSession(router, _registry_with(terminal), orchestrate=False)
+
+    result = session.chat("check if the build passes")
+    assert result == "构建失败\n\n[命令退出码为 2]"
+    assert session.last_run_status == "completed"
+
+
+def test_turn_expectation_classifies_both_heuristics_once():
+    from app.agent.runtime import TurnExpectation
+
+    assert TurnExpectation.from_request("请运行测试", []) == TurnExpectation(run_command=True)
+    assert TurnExpectation.from_request("帮我修复这个 bug", []) == TurnExpectation(use_tools=True)
+    assert TurnExpectation.from_request("解释一下这个函数", []) == TurnExpectation()
+    history = [{"role": "user", "content": "你来操作试一下"}, {"role": "assistant", "content": "没有终端"}]
+    assert TurnExpectation.from_request("继续", history).run_command
+
+
+@pytest.mark.parametrize("exit_code", [0, 7])
+def test_terminal_request_waits_for_exit_and_reports_status(exit_code):
+    import json
+
+    from app.tools.registry import Tool
+
+    router = FakeRouter([
+        _resp_tool("start", "exec_command", {"command": "run"}),
+        _resp_text("提前结束"),
+        _resp_tool("poll", "write_stdin", {"session_id": "process-1"}),
+        _resp_text("已收到执行结果"),
+    ])
+    registry = _registry_with(
+        Tool("exec_command", "Start", {}, lambda args: json.dumps({
+            "status": "running", "session_id": "process-1",
+        })),
+        Tool("write_stdin", "Poll", {}, lambda args: json.dumps({
+            "status": "exited", "exit_code": exit_code,
+        })),
+    )
+    session = AgentSession(router, registry, orchestrate=False)
+
+    result = session.chat("麻烦把 CI 那套在本机走一遍")
+    assert "请用 write_stdin 轮询：process-1" in router.calls[2][-1]["content"]
+    # A non-zero exit is reported, not used to replace the model's conclusion.
+    assert session.last_run_status == "completed"
+    assert "已收到执行结果" in result
+    if exit_code:
+        assert f"命令退出码为 {exit_code}" in result
+
+
+def test_failed_poll_clears_dead_session_and_does_not_block():
+    from app.tools.registry import Tool, ToolExecutionError
+
+    router = FakeRouter([
+        _resp_tool("start", "exec_command", {"command": "pytest"}),
+        _resp_text("先这样"),
+        _resp_tool("poll", "write_stdin", {"session_id": "process-1"}),
+        _resp_text("会话已结束"),
+    ])
+
+    def poll(args):
+        raise ToolExecutionError("unknown session_id: process-1")
+
+    registry = _registry_with(
+        Tool("exec_command", "Start", {}, lambda args: '{"status":"running","session_id":"process-1"}'),
+        Tool("write_stdin", "Poll", {}, poll),
+    )
+    session = AgentSession(router, registry, orchestrate=False)
+
+    result = session.chat("请运行测试")
+    # A dead session is terminal evidence; it must not force a poll loop.
+    assert session.last_run_status == "completed"
+    assert "会话已结束" in result
+    assert "命令工具报错" in result
+
+
+@pytest.mark.parametrize("alive", [False, True])
+def test_pty_session_is_recorded_as_terminal_evidence(alive):
+    from app.agent.terminal_execution import record_session_state
+    from app.tools.registry import Tool
+
+    router = FakeRouter([
+        _resp_tool("open", "terminal_open", {"command": "pytest"}),
+        _resp_text("终端会话已就绪" if alive else "测试已完成"),
+    ])
+
+    def run_pty(args):
+        record_session_state("term-1", alive, None if alive else 0)
+        return "[session term-1] ok"
+
+    registry = _registry_with(Tool("terminal_open", "Open PTY", {}, run_pty))
+    session = AgentSession(router, registry, orchestrate=False)
+
+    assert session.chat("请运行测试") == ("终端会话已就绪" if alive else "测试已完成")
+    assert session.last_run_status == "completed"
+    assert len(router.calls) == 2
+
+
+def test_wait_for_exit_pty_uses_terminal_send_on_oauth_retry_and_continue():
+    from app.agent.terminal_execution import record_session_state
+
+    class OAuthRouter(FakeRouter):
+        provider = "openai_chatgpt"
+
+        def create_message(self, messages, tools=None, require_tool=False, **kwargs):
+            if require_tool:
+                forced_tools.append([tool["name"] for tool in tools])
+            return super().create_message(messages, tools=tools)
+
+    forced_tools = []
+    router = OAuthRouter([
+        _resp_tool("open", "terminal_open", {"command": "pytest", "wait_for_exit": True}),
+        _resp_text("仍在运行"),
+        _resp_text("仍在运行"),
+        _resp_text("继续等待"),
+        _resp_tool("poll", "terminal_send", {"session_id": "term-1", "input": "", "enter": False}),
+        _resp_text("测试已结束"),
+    ])
+
+    def open_pty(args):
+        record_session_state("term-1", True, wait_for_exit=args["wait_for_exit"])
+        return "[session term-1]"
+
+    def poll_pty(args):
+        record_session_state(args["session_id"], False, 0, wait_for_exit=True)
+        return "[exit_code=0]"
+
+    registry = _registry_with(
+        Tool("terminal_open", "Open PTY", {}, open_pty),
+        Tool("terminal_send", "Poll PTY", {}, poll_pty),
+        Tool("write_stdin", "Poll command", {}, lambda _: pytest.fail("wrong polling tool")),
+    )
+    session = AgentSession(router, registry, orchestrate=False)
+
+    assert "terminal_send" in session.chat("请运行测试")
+    assert session.last_run_status == "blocked"
+    assert session.chat("继续") == "测试已结束"
+    assert session.last_run_status == "completed"
+    assert forced_tools == [["terminal_send"], ["terminal_send"]]
+
+
+@pytest.mark.parametrize("orchestrate", [False, True])
+def test_nonzero_command_exit_is_reported_without_blocking(orchestrate):
+    from app.tools.registry import Tool
+
+    router = FakeRouter([
+        *([_plan_json({"id": "t1", "content": "运行测试"})] if orchestrate else []),
+        _resp_tool("start", "exec_command", {"command": "pytest"}),
+        _resp_text("测试失败，原因见输出"),
+    ])
+    terminal = Tool("exec_command", "Start", {},
+                    lambda _: '{"status":"exited","exit_code":7,"session_id":"s1"}')
+    session = AgentSession(router, _registry_with(terminal), orchestrate=orchestrate)
+
+    result = session.chat("Please run the tests")
+    # Reported as a fact; the model's analysis is preserved.
+    assert "测试失败" in result
+    assert "命令退出码为 7" in result
+    assert session.last_run_status == "completed"
+
+
+@pytest.mark.parametrize("request_text", ["Please run the tests", "麻烦把 CI 那套在本机走一遍"])
+def test_nonzero_shell_exit_is_recorded_by_exit_hook(tmp_path, request_text):
+    from app.config.loader import use_workspace_root
+    from app.tools.builtin.shell import SHELL
+
+    router = FakeRouter([
+        _resp_tool("start", "shell", {"command": "exit 7"}),
+        _resp_text("命令已结束"),
+    ])
+    session = AgentSession(router, _registry_with(SHELL), orchestrate=False)
+
+    with use_workspace_root(tmp_path):
+        result = session.chat(request_text)
+    # Reported as a fact; the model's analysis is preserved.
+    assert "命令退出码为 7" in result
+    assert "命令已结束" in result
+    assert session.last_run_status == "completed"
+    assert len(router.calls) == 2
+
+
+@pytest.mark.parametrize("run_another_command", [False, True])
+def test_shell_timeout_is_reported_without_forcing_oauth_tool_call(tmp_path, monkeypatch, run_another_command):
+    import subprocess
+
+    from app.config.loader import use_workspace_root
+    from app.tools.builtin import shell
+
+    class OAuthRouter(FakeRouter):
+        provider = "openai_chatgpt"
+
+        def create_message(self, messages, tools=None, require_tool=False, **kwargs):
+            assert not require_tool
+            return super().create_message(messages, tools=tools)
+
+    def run_process(argv, *, cwd, timeout, cancel):
+        if timeout == 1:
+            raise subprocess.TimeoutExpired(argv, timeout)
+        return subprocess.CompletedProcess(argv, 0, stdout="ok", stderr="")
+
+    monkeypatch.setattr(shell, "run_process", run_process)
+    router = OAuthRouter([
+        _resp_tool("timeout", "shell", {"command": "echo check", "timeout": 1}),
+        *([_resp_tool("ok", "shell", {"command": "echo other"})] if run_another_command else []),
+        _resp_text("检查已结束"),
+    ])
+    session = AgentSession(router, _registry_with(shell.SHELL), orchestrate=False)
+
+    with use_workspace_root(tmp_path):
+        result = session.chat("请运行测试")
+
+    assert result.startswith("检查已结束")
+    assert "命令工具报错：timeout: command exceeded 1s and was killed" in result
+    assert len(router.calls) == (3 if run_another_command else 2)
+
+
+def test_later_success_keeps_earlier_nonzero_command_exits(tmp_path):
+    from app.config.loader import use_workspace_root
+    from app.tools.builtin.shell import SHELL
+
+    router = FakeRouter([
+        _resp_tool("first", "shell", {"command": "exit 7"}),
+        _resp_tool("second", "exec_command", {"command": "run"}),
+        _resp_tool("last", "shell", {"command": "exit 0"}),
+        _resp_text("检查已结束"),
+    ])
+    terminal = Tool("exec_command", "Start", {}, lambda _: '{"status":"exited","exit_code":2}')
+    session = AgentSession(router, _registry_with(SHELL, terminal), orchestrate=False)
+
+    with use_workspace_root(tmp_path):
+        result = session.chat("请运行测试")
+
+    assert result == "检查已结束\n\n[命令退出码为 7；命令退出码为 2]"
+    assert session.last_run_status == "completed"
+
+
+def test_terminal_request_does_not_retry_after_approval_denial():
+    router = FakeRouter([_resp_tool("start", "exec_command", {}), _resp_text("已运行测试")])
+    tool = Tool("exec_command", "Start command", {}, lambda _: pytest.fail("denied tool executed"),
+                requires_approval=True)
+    session = AgentSession(router, _registry_with(tool), approval=DenyAll(), orchestrate=False)
+
+    result = session.chat("请运行测试")
+    # Denial is surfaced as a fact next to the answer, not as a blocking turn.
+    assert "已运行测试" in result
+    assert "工具审批未通过：exec_command" in result
+    assert session.last_run_status == "completed"
+    assert len(router.calls) == 2
+
+
+def test_continue_polls_only_the_original_terminal_session():
+    router = FakeRouter([
+        _resp_tool("start", "exec_command", {"command": "pytest"}),
+        _resp_text("已完成"),
+        _resp_text("已完成"),
+        _resp_tool("old", "write_stdin", {"session_id": "old"}),
+        _resp_text("已完成"),
+        _resp_tool("current", "write_stdin", {"session_id": "current"}),
+        _resp_text("本次测试已结束"),
+    ])
+    registry = _registry_with(
+        Tool("exec_command", "Start", {}, lambda _: '{"status":"running","session_id":"current"}'),
+        Tool("write_stdin", "Poll", {}, lambda _: '{"status":"exited","exit_code":0}'),
+    )
+    session = AgentSession(router, registry, orchestrate=False)
+
+    assert "进程尚未退出" in session.chat("请运行测试")
+    assert session.last_run_status == "blocked"
+    assert session.chat("继续") == "本次测试已结束"
+    assert session.last_run_status == "completed"
+
+
+def test_untracked_running_process_is_reported_instead_of_silently_dropped():
+    router = FakeRouter([
+        _resp_tool("start", "exec_command", {"command": "pytest"}),
+        _resp_text("仍在运行"),
+        _resp_text("仍在运行，等待轮询"),
+        _resp_text("索引在运行后写入"),
+        _resp_tool("late", "write_stdin", {"session_id": "current"}),
+        _resp_text("进程已结束"),
+    ])
+    registry = _registry_with(
+        Tool("exec_command", "Start", {}, lambda _: '{"status":"running","session_id":"current"}'),
+        Tool("write_stdin", "Poll", {}, lambda _: '{"status":"exited","exit_code":0}'),
+    )
+    session = AgentSession(router, registry, orchestrate=False)
+
+    assert "进程尚未退出" in session.chat("请运行测试")
+    # A different question drops the tracking, but says so instead of hiding it.
+    answer = session.chat("索引何时写入？")
+    assert "索引在运行后写入" in answer
+    assert "本轮不再跟踪：current" in answer
+    assert session.last_run_status == "completed"
+    # Tracking really was dropped: a later "继续" cannot re-adopt the session,
+    # so the model polls it as ordinary work.
+    assert session.chat("继续") == "进程已结束"
+    assert not session._pending_terminal_sessions
 
 
 def test_direct_action_request_fails_if_model_only_simulates_tools():

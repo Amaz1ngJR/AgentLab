@@ -6,7 +6,7 @@ import threading
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 
-from app.agent.approval import ApprovalResult, request_tool_approval
+from app.agent.approval import ApprovalResult, request_tool_approval, use_approval_cancel
 from app.agent.cancel import CancelToken
 
 
@@ -68,8 +68,10 @@ def service_child_approvals(requests: queue.Queue):
                                description=(
                     f"[child {item.child_run_id}; workspace {item.workspace}] {item.tool.description}"
                 )) if item.child_run_id else item.tool
-                with use_workspace_root(item.workspace or workspace_root()):
+                with use_workspace_root(item.workspace or workspace_root()), use_approval_cancel(item.cancel):
                     item.result = request_tool_approval(item.policy, tool, item.action, item.arguments)
+                if item.cancel.cancelled:
+                    item.result = ApprovalResult(False, cancelled=True)
                 # A child cannot turn a single approval into a run-wide auto grant.
                 if item.result.feedback == "__enable_auto_execute__":
                     item.result.feedback = None

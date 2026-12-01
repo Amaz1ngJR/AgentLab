@@ -24,14 +24,16 @@
 from __future__ import annotations
 
 import platform
+import re
 import subprocess
 
+from app.agent.terminal_execution import record_shell_exit
 from app.tools.builtin.files import (
     WorkspacePathError,
     _outside_workspace_approval,
     _resolve_within_workspace,
 )
-from app.tools.registry import Tool, ToolExecutionError, current_cancel_token
+from app.tools.registry import ProcessFailure, Tool, ToolExecutionError, current_cancel_token
 from app.tools.output_budget import OUTPUT_TOKEN_LIMIT_SCHEMA
 from app.tools.rtk_builtin import BuiltinRTK
 from app.util.process import decode_process_output, run_process
@@ -42,6 +44,18 @@ MAX_OUTPUT_BYTES = 4_000
 
 # 默认超时:30 秒。模型可在 args 里指定更长(比如 pytest 大概要 60s+)。
 DEFAULT_TIMEOUT = 30
+
+_EXIT_CODE_RE = re.compile(r"\[exit code: (-?\d+)\]")
+
+
+def reported_exit_code(output: str) -> int | None:
+    """Extract the exit status appended by _run_shell; the last marker wins.
+
+    A non-zero exit is a normal tool result, so callers that need pass/fail
+    semantics (for example delivery verification) read the status from here.
+    """
+    matches = _EXIT_CODE_RE.findall(output or "")
+    return int(matches[-1]) if matches else None
 
 
 def _build_argv(command: str) -> list[str]:
@@ -91,6 +105,7 @@ def _run_shell(args: dict) -> str:
     try:
         completed = run_process(argv, cwd=str(cwd), timeout=timeout, cancel=cancel)
         stdout, stderr, returncode = completed.stdout, completed.stderr, completed.returncode
+        record_shell_exit(returncode)
     except subprocess.TimeoutExpired as exc:
         details = []
         windows = platform.system() == "Windows"
@@ -115,10 +130,14 @@ def _run_shell(args: dict) -> str:
             message += "\n[partial output]\n" + partial
         if partial_path:
             message += "\n" + output_reference(partial_path)
-        raise ToolExecutionError(message) from exc
+        # The process itself did not finish: no model round can fix that.
+        raise ProcessFailure(message) from exc
     except FileNotFoundError as exc:
         # 没装 bash / powershell 时
-        raise ToolExecutionError(f"shell not found: {exc}")
+        raise ProcessFailure(f"shell not found: {exc}") from exc
+    except OSError as exc:
+        # Spawn or pipe failure (resource limits, sandbox denial, lost cwd).
+        raise ProcessFailure(f"failed to start command: {exc}") from exc
 
     # ── 内置 RTK 输出过滤 ────────────────────────────────────────────────────
     # 命令仍由 AgentLab 原样执行：审批、cwd、timeout 与退出码完全不变。RTK 仅在
@@ -158,12 +177,11 @@ def _run_shell(args: dict) -> str:
             archive = archive_output(full)
         truncated = output[:MAX_OUTPUT_BYTES * 3 // 4] + "\n…\n" + output[-MAX_OUTPUT_BYTES // 4:]
         output = f"{truncated}\n\n[...truncated, total {len(output)} bytes]\n[exit code: {returncode}]"
-    if returncode != 0:
-        if archive:
-            output += "\n" + output_reference(archive)
-        raise ToolExecutionError(output)
     if archive:
         output += "\n" + output_reference(archive)
+    # A non-zero exit is a normal result, not a tool failure: the output already
+    # ends with [exit code: N], and the model interprets it the same way it
+    # interprets exec_command's {"status": "exited", "exit_code": N}.
     return output
 
 

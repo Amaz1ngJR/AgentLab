@@ -13,6 +13,7 @@ import textwrap
 
 import pytest
 
+from app.agent.terminal_execution import TerminalExecution
 from app.tools.builtin import interactive as I
 from app.tools.builtin.interactive import (
     MAX_OUTPUT_BYTES,
@@ -143,9 +144,15 @@ def test_terminal_open_returns_session_id_and_banner(repl_cmd):
     m = PtySessionManager()
     try:
         tools = _tools(m)
-        out = tools["terminal_open"].executor({"command": repl_cmd, "timeout": 10})
+        evidence = TerminalExecution()
+        with evidence.observe():
+            out = tools["terminal_open"].executor({"command": repl_cmd, "timeout": 10})
         assert "[session term-1]" in out
         assert "FAKE-REPL ready" in out
+        assert m.get("term-1").alive
+        assert evidence.interactive_ready
+        assert evidence.followup() is None
+        assert evidence.completion_error() is None
     finally:
         m.close_all()
 
@@ -217,14 +224,19 @@ def test_terminal_send_polls_without_writing_and_drains_completed_process():
     manager = PtySessionManager()
     try:
         tools = _tools(manager)
-        first = tools["terminal_open"].executor({
-            "command": command, "wait_for_exit": True, "timeout": 1,
-        })
-        assert "仍在运行" in first
-        result = tools["terminal_send"].executor({"session_id": "term-1", "timeout": 5})
+        evidence = TerminalExecution()
+        with evidence.observe():
+            first = tools["terminal_open"].executor({
+                "command": command, "wait_for_exit": True, "timeout": 1,
+            })
+            assert "仍在运行" in first
+            assert evidence.running == {"term-1": "terminal_send"}
+            result = tools["terminal_send"].executor({"session_id": "term-1", "timeout": 5})
         assert "finished" in result
         assert "unexpected input" not in result
         assert "exit_code=0" in result
+        assert evidence.completion_error() is None
+        assert evidence.exit_code == 0
         assert "exit_code=0" in tools["terminal_send"].executor({"session_id": "term-1"})
     finally:
         manager.close_all()
@@ -337,7 +349,7 @@ def test_command_session_poll_and_stdin_share_approval_and_process(tmp_path, com
     try:
         with use_workspace_root(tmp_path):
             command_tools = {"exec_command", "write_stdin"}
-            assert not command_tools.intersection(t["name"] for t in registry.schemas_for_task("查看文件"))
+            assert command_tools <= {t["name"] for t in registry.schemas_for_task("你来操作试一下")}
             assert command_tools <= {t["name"] for t in registry.schemas_for_task("运行测试")}
             if os.name == "nt":
                 command = "[Console]::Write('ready'); [Console]::Write([Console]::ReadLine())"

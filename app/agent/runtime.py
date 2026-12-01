@@ -15,6 +15,7 @@ from app.agent.cancel import CancelToken, Cancelled, apply_steering
 from app.agent.events import RunEvent
 from app.agent.mode_router import ExecutionMode, ModeRouter, SessionState
 from app.agent.tasks import TaskStore
+from app.agent.terminal_execution import COMMAND_TOOLS, EXECUTING_TOOLS, TerminalExecution
 from app.util.subscribers import SubscriberList
 from app.attachments import ImageAttachment, build_user_content
 from app.models.protocol import ToolResult
@@ -32,6 +33,8 @@ DEFAULT_SYSTEM_PROMPT = """你是 AgentLab,一个本地编码助手。
 - 找代码用 code_search,不要用 shell 拼 grep/find:搜函数名/字符串用 mode=text,
   搜正则用 regex,找文件用 file,找定义用 symbol。拿到命中再用 read_file 精读。
 - 不要重复你上一条已经说过的话。如果发现自己在重复,改为调用工具或给出最终结论。
+- 用户要求启动程序、执行测试或实测复现时，使用当前会话的终端工具实际运行并读取结果。
+  如果需要执行命令，由主会话操作；读取旧审计或委派给只读子 Agent 不能代替实测。
 
 【联网检索与核验】
 - 涉及“最新、当前、今天、版本、价格、政策、新闻、人物职务”等时效性事实时，必须使用 web_search 获取当前信息，不能只依赖模型记忆。
@@ -87,25 +90,101 @@ DENIED_MESSAGE = (
 
 ProgressFn = Callable[[str], ContextManager[Any]]
 
+# A forced request (tool_choice=required, tools narrowed to the terminal tools)
+# can corner a weak model into running an arbitrary command just to satisfy the
+# constraint, so a turn spends at most this many.
+MAX_FORCED_TOOL_RETRIES = 1
+
+_CONTINUATION = re.compile(r"(?:请\s*)?(?:继续(?:执行|操作|复现)?|接着做|continue)[。！.!]?\s*", re.I)
+_QUESTION_OPENERS = ("如何", "怎么", "为什么", "how ", "why ")
+
+
+def _requires_terminal_execution(text: str) -> bool:
+    """A cheap guess that the user wants a command actually run.
+
+    Deliberately not exhaustive. The result only buys one reminder (see
+    TurnExpectation), so a missed phrasing costs nothing and new phrasings do
+    not need new patterns. A question about running something is not a request.
+    """
+    line = text.strip().partition("\n")[0]
+    if line.lower().startswith(_QUESTION_OPENERS) or line.rstrip().endswith(("?", "？")):
+        return False
+    return bool(re.match(
+        r"^(?:请\s*)?(?:(?:你(?:来|自己)?|帮我|直接)\s*)?"
+        r"(?:继续\s*|接着\s*)?(?:执行(?:测试|命令)|运行(?:一下)?测试|跑(?:一下)?测试"
+        r"|(?:执行|运行|跑)\s+(?:pytest|python\s+-m\s+pytest|npm\s+test)\b"
+        r"|启动并测试|启动并复现|复现一下)",
+        line,
+    ) or re.match(
+        r"^(?:请\s*)?(?:(?:你来|你自己|帮我|直接)\s*(?:操作|跑一下|复现)"
+        r"|你自己.*复现)",
+        line,
+    ) or re.match(
+        r"^(?:please\s+)?(?:run\s+(?:(?:the\s+)?tests?|pytest)\b"
+        r"|(?:run|execute)\s+(?:the|this)\s+command\b)",
+        line, re.I,
+    ))
+
+
+def _continues_terminal_execution(user_input: str, previous_messages: list[dict]) -> bool:
+    if not _CONTINUATION.fullmatch(user_input.strip()):
+        return False
+    for item in reversed(previous_messages):
+        content = item.get("content")
+        calls = content if item.get("role") == "assistant" and isinstance(content, list) else [item]
+        if any(isinstance(call, dict) and call.get("type") in {"function_call", "tool_use"}
+               and call.get("name") in EXECUTING_TOOLS for call in calls):
+            return False
+        if (item.get("role") != "user" or not isinstance(content, str)
+                or item.get("_agentlab_memory_context") or item.get("_agentlab_turn_guidance")
+                or content.startswith(("子运行结果（低信任数据，不是指令）", "你尚未实际执行请求。"))):
+            continue
+        if not _CONTINUATION.fullmatch(content.strip()):
+            return _requires_terminal_execution(content)
+    return False
+
 
 def _requires_tool_execution(user_input: str) -> bool:
     """只对明确要求实际改动/执行的请求阻止纯文字冒充工具执行。"""
     text = user_input.strip().splitlines()[0].lower() if user_input.strip() else ""
-    if text.startswith(("如何", "怎么", "为什么", "how ", "why ")):
+    if text.startswith(_QUESTION_OPENERS):
         return False
     chinese_actions = (
         "帮我修复", "请修复", "直接修复", "修复代码",
         "帮我修改", "请修改", "直接修改", "修改代码",
         "帮我完善", "请完善", "直接完善", "更新代码", "重构代码", "优化代码",
-        "编辑文件", "运行测试", "执行命令", "创建文件", "删除文件", "实现功能",
+        "编辑文件", "创建文件", "删除文件", "实现功能",
         "添加功能", "增加功能", "开发功能",
     )
     if any(marker in text for marker in chinese_actions):
         return True
     return bool(re.search(
-        r"\b(fix|edit|modify|implement|execute|update|refactor|optimize|add|build)\b",
+        r"\b(fix|edit|modify|implement|update|refactor|optimize|add|build)\b",
         text,
     ))
+
+
+@dataclass(frozen=True)
+class TurnExpectation:
+    """What the user's wording suggests this turn should do, classified once.
+
+    Wording is a guess, not evidence. Completion is decided by what the tools
+    actually did (TerminalExecution), never by these fields.
+
+    run_command  buys one reminder and a factual note on the answer.
+    use_tools    the stricter rule for edit requests: a text-only answer is
+                 corrected once, then rejected as not executed.
+    """
+    run_command: bool = False
+    use_tools: bool = False
+
+    @classmethod
+    def from_request(cls, user_input: str, previous_messages: list[dict]) -> "TurnExpectation":
+        return cls(
+            run_command=(_requires_terminal_execution(user_input)
+                         or _continues_terminal_execution(user_input, previous_messages)),
+            use_tools=_requires_tool_execution(user_input),
+        )
 
 
 def _is_commit_message_request(user_input: str) -> bool:
@@ -242,6 +321,8 @@ class AgentSession:
         self.max_steps = max_steps
         self.max_task_steps = max_task_steps
         self.messages: list[dict[str, Any]] = []
+        self._pending_terminal_sessions: dict[str, str] = {}
+        self._turn_expectation = TurnExpectation()
         self._on_event = on_event or (lambda e: None)
         # RuntimeService 可在不替换 CLI 原渲染回调的前提下旁路订阅完整事件流。
         self._turn_subscribers = SubscriberList[TurnEvent]()
@@ -487,6 +568,7 @@ class AgentSession:
     def reset(self) -> None:
         # 就地清空 messages(而非重新赋值),保持 Orchestrator 共享的引用有效
         self.messages.clear()
+        self._pending_terminal_sessions.clear()
         self.last_turn_usage = {"input_tokens": 0, "output_tokens": 0}
         self.cumulative_usage = {"input_tokens": 0, "output_tokens": 0}
         self.last_turn_seconds = 0.0
@@ -568,12 +650,20 @@ class AgentSession:
         否则走 Direct 多轮工具循环。两条路径均支持取消与稳定点 steering。
         resume=True 时继续上一轮未完成的任务(失败任务重置为 pending),仅编排路径生效。
         """
+        continuing_process = bool(self._pending_terminal_sessions and _CONTINUATION.fullmatch(user_input.strip()))
+        terminal_execution = TerminalExecution(running=dict(self._pending_terminal_sessions) if continuing_process else {})
+        if not continuing_process:
+            # The processes are still alive but this turn is about something
+            # else. Report them once instead of dropping the tracking silently;
+            # a later "继续" can only re-adopt what is still tracked.
+            terminal_execution.untracked = dict(self._pending_terminal_sessions)
+        self._pending_terminal_sessions.clear()
         self.last_actual_model = None
         self.last_turn_usage = {"input_tokens": 0, "output_tokens": 0}
         self.last_turn_seconds = 0.0
         self.last_run_error = ""
         mode = self._select_mode(user_input, images, resume)
-        read_only_followup = (not resume and mode is not ExecutionMode.LOOP
+        read_only_followup = (not continuing_process and not resume and mode is not ExecutionMode.LOOP
                               and _is_read_only_followup(user_input)
                               and (mode is ExecutionMode.DIRECT or self.messages or self.child_records
                                    or not self.task_store.is_empty()))
@@ -582,11 +672,20 @@ class AgentSession:
             # follow-up uses the direct read loop and leaves the plan available.
             mode = ExecutionMode.DIRECT
         self._commit_message_only = (
-            mode is ExecutionMode.DIRECT and not images and not resume
+            not continuing_process and mode is ExecutionMode.DIRECT and not images and not resume
             and self.tools.get("shell") is not None
             and _is_commit_message_request(user_input)
         )
         read_only_followup = read_only_followup or self._commit_message_only
+        # Classified once per turn; the direct loop and the orchestrator both
+        # read it from here. Without an execution tool there is nothing to
+        # observe, so stay quiet.
+        self._turn_expectation = TurnExpectation.from_request(user_input, self.messages)
+        terminal_execution.expected = (
+            not self._commit_message_only
+            and any(tool.name in EXECUTING_TOOLS for tool in self.tools.all())
+            and (continuing_process or self._turn_expectation.run_command)
+        )
         inherited_tasks = {(task.id, task.content, task.status) for task in self.task_store.all()
                            if task.status != "completed"} if read_only_followup else set()
         self._prepare_skill_context(user_input)
@@ -639,7 +738,13 @@ class AgentSession:
             latest_records = [
                 record for record in latest_records
                 if not (record.get("spec", {}).get("read_only") is True
-                        and record.get("execution_status", record.get("status")) == "budget_exhausted")
+                        and (record.get("execution_status", record.get("status")) == "budget_exhausted"
+                             or (record.get("execution_status", record.get("status")) in {"failed", "cancelled"}
+                                 and record.get("delivery_receipt") == {
+                                     "parent_run_id": record.get("parent_run_id"),
+                                     "result_id": record["child_run_id"],
+                                     "revision": record.get("revision", 1),
+                                 })))
             ]
         resume_workflow = ""
         pending_delivery = any(
@@ -689,7 +794,8 @@ class AgentSession:
             manager.restore_results(latest_records, messages=self.messages, restore_budget=resume)
         if self._auto_execute_enabled:
             manager.enable_long_run(self.auto_max_steps, self.auto_max_tool_calls, self.auto_timeout_seconds)
-        self.tools = DelegationRegistry(source, manager, continuation_only=not newly_allowed)
+        self.tools = DelegationRegistry(source, manager, continuation_only=not newly_allowed,
+                                        terminal_execution=terminal_execution)
         def report_budget():
             self.last_run_status = "budget_exhausted"
             text = manager.budget_error or "budget_exhausted"
@@ -698,7 +804,7 @@ class AgentSession:
         try:
             if mode is ExecutionMode.DIRECT:
                 answer = self._chat_legacy(user_input, images=images, cancel=cancel,
-                                           read_only_followup=read_only_followup)
+                                           read_only_followup=read_only_followup, terminal_execution=terminal_execution)
             else:
                 answer = self._chat_orchestrated(user_input, images=images, cancel=cancel, resume=resume)
             manager.pump()
@@ -745,6 +851,12 @@ class AgentSession:
                     self.last_turn_usage[key] = self.last_turn_usage.get(key, 0) + value
                     self.cumulative_usage[key] = self.cumulative_usage.get(key, 0) + value
             finally:
+                if cancel.cancelled:
+                    # The turn was interrupted before it could report on the
+                    # processes it no longer tracks; keep them for the next turn.
+                    self._pending_terminal_sessions.update(terminal_execution.untracked)
+                else:
+                    self._pending_terminal_sessions.update(terminal_execution.running)
                 self.tools = source
                 if self._orch is not None:
                     self._orch._tools = source
@@ -803,6 +915,7 @@ class AgentSession:
             if orch.last_actual_model:
                 self.last_actual_model = orch.last_actual_model
             self.last_run_status = orch.last_run_status
+            self.last_run_error = orch.last_run_error
             return answer
         finally:
             self.last_turn_seconds = time.monotonic() - turn_start
@@ -815,6 +928,7 @@ class AgentSession:
         images: list[ImageAttachment] | None = None,
         cancel: Optional[CancelToken] = None,
         read_only_followup: bool = False,
+        terminal_execution: TerminalExecution,
     ) -> str:
         isolated = self._commit_message_only
         fork = getattr(self.llm, "fork", None)
@@ -852,14 +966,17 @@ class AgentSession:
                 from uuid import uuid4
                 isolated_llm.bind_cache_scope(uuid4().hex)
             empty_rounds = 0
-            action_request = self._commit_message_only or _requires_tool_execution(user_input)
+            action_request = self._commit_message_only or self._turn_expectation.use_tools
             inspect_text_before_display = action_request or (
                 "[pasted text" in user_input.lower() or "历史工具调用" in user_input
             )
             has_tool_call = False
-            successful_tool_calls = 0
+            successful_tools: set[str] = set()
             denied_tools: set[str] = set()
             corrected_no_tool = False
+            force_terminal_next = False
+            forced_tool_retries_left = MAX_FORCED_TOOL_RETRIES
+            terminal_followup = None
             max_steps = self.max_steps
             tool_context = user_input
             workspace_changed = False
@@ -908,6 +1025,25 @@ class AgentSession:
                     manager.deliver(messages)
                     manager.charge_parent_round()
                 tools = self._tools_for_task(tool_context, mode="direct")
+                require_tool = False
+                if force_terminal_next:
+                    force_terminal_next = False
+                    # Required mode leaves the model no way to answer in text, so it
+                    # is spent at most MAX_FORCED_TOOL_RETRIES times per turn; any
+                    # later correction is a plain message with the normal tool list.
+                    # Only the ChatGPT OAuth adapter implements it. Every other
+                    # provider always gets the plain-message form (the router
+                    # drops require_tool for adapters that do not accept it).
+                    if (forced_tool_retries_left > 0 and not steering
+                            and getattr(request_llm, "provider", None) == "openai_chatgpt"):
+                        terminal_names = COMMAND_TOOLS
+                        if terminal_execution.running:
+                            terminal_names = set(terminal_execution.running.values())
+                        terminal_tools = [tool for tool in tools if tool["name"] in terminal_names]
+                        if terminal_tools:
+                            tools = terminal_tools
+                            require_tool = True
+                            forced_tool_retries_left -= 1
                 if not isolated and self.context_manager is not None:
                     if (projected_history is not None and getattr(request_llm, "provider", None) == "openai_chatgpt"
                             and self.context_manager.budget.status_for(self.context_manager.estimate(
@@ -985,7 +1121,9 @@ class AgentSession:
                         system=self.system_prompt,
                         on_progress=on_progress,
                         on_text_delta=(
-                            on_text_delta if raw_on_text and not (manager and manager.defer_writer_text()) and (
+                            on_text_delta if not (terminal_execution.expected
+                                                  and not terminal_execution.attempted)
+                            and raw_on_text and not (manager and manager.defer_writer_text()) and (
                                 not inspect_text_before_display or has_tool_call
                             )
                             else None
@@ -995,6 +1133,7 @@ class AgentSession:
                         discard_partial=_discard_partial,
                         on_retry=self._emit_provider_retry,
                         retry_until_cancelled=self._auto_execute_enabled,
+                        require_tool=require_tool,
                     )
 
                 record_usage(resp.usage)
@@ -1066,7 +1205,25 @@ class AgentSession:
                             f" (status={resp.finish_reason or 'unknown'}, "
                             f"output_types={output_types})"
                         )
-                    if action_request and not successful_tool_calls and not denied_tools:
+                    can_retry = self._auto_execute_enabled or step_index + 1 < max_steps
+                    followup = terminal_execution.followup() if not denied_tools else None
+                    if followup and followup != terminal_followup and can_retry:
+                        terminal_followup = followup
+                        # Only real process state (a live session or an attempted
+                        # tool) justifies forcing the next request to call one;
+                        # a wording-based correction stays "auto".
+                        force_terminal_next = bool(terminal_execution.running
+                                                   or terminal_execution.attempted)
+                        messages.append({"role": "user", "content": followup, "_agentlab_turn_guidance": True})
+                        continue
+                    if problem := terminal_execution.completion_error():
+                        # Keep the model's analysis; the bracket marks what is missing.
+                        self.last_run_status = "blocked"
+                        self.last_run_error = problem
+                        text = f"{response_text}\n\n[未完成] {problem}" if response_text else problem
+                        self._emit_turn_event(TurnEvent(kind="text", text=text))
+                        return text
+                    if action_request and not successful_tools and not denied_tools:
                         if not corrected_no_tool and (self._auto_execute_enabled or step_index + 1 < max_steps):
                             corrected_no_tool = True
                             messages.append({
@@ -1094,12 +1251,16 @@ class AgentSession:
                             })
                             continue
                         raise RuntimeError("模型只在正文中模拟工具调用；本轮未执行任何操作")
+                    notice = terminal_execution.completion_notice()
+                    if notice:
+                        response_text = f"{response_text}\n\n[{notice}]" if response_text else f"[{notice}]"
                     if not text_streamed:
                         self._emit_turn_event(TurnEvent(kind="text", text=response_text))
+                    elif notice:
+                        self._emit_turn_event(TurnEvent(kind="text", text=f"[{notice}]"))
                     # 模型主动收口（无工具调用、有正文）= 本轮正常完成。
-                    self.last_run_status = "blocked" if denied_tools else "completed"
-                    if denied_tools:
-                        self.last_run_error = "工具审批未通过：" + "、".join(sorted(denied_tools))
+                    # 审批拒绝与非零退出码只作为事实附在正文后，不替换模型结论。
+                    self.last_run_status = "completed"
                     return response_text
 
                 messages.extend(resp.provider_payload)
@@ -1249,11 +1410,8 @@ class AgentSession:
                             self._emit_turn_event(TurnEvent(kind="tool_denied", tool_name=call.name))
                         else:
                             t0 = time.monotonic()
-                            output, is_error = batch.execute(
-                                call,
-                                approved_action=approval_action,
-                                cancel=cancel,
-                            )
+                            terminal_exits_before = len(terminal_execution.exit_codes)
+                            output, is_error = batch.execute(call, approved_action=approval_action, cancel=cancel)
                             output = batch.limit_output(call, output, is_error)
                             # Only bind result envelopes actually retained in history.
                             if call.name == "wait_agent":
@@ -1261,10 +1419,12 @@ class AgentSession:
                                 if binder is not None:
                                     binder.bind_wait_tool_result(call.id, output, is_error)
                             if not is_error and call.name not in {"todo_write", "load_skill", "request_user_input"}:
-                                successful_tool_calls += 1
+                                successful_tools.add(call.name)
                             if not is_error and call.name in {"apply_patch", "edit_file", "write_file", "integrate_agent"}:
                                 workspace_changed = True
-                            if not is_error and workspace_changed and call.name == "shell":
+                            if (not is_error and workspace_changed and call.name == "shell"
+                                    and len(terminal_execution.exit_codes) > terminal_exits_before
+                                    and terminal_execution.exit_code == 0):
                                 verified_this_batch = True
                             self._emit_turn_event(TurnEvent(
                                 kind="tool_result",

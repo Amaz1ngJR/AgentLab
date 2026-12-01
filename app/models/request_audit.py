@@ -6,6 +6,7 @@ from functools import wraps
 import hashlib
 import json
 from threading import Lock
+from urllib.parse import urlsplit
 from uuid import uuid4
 
 
@@ -13,6 +14,7 @@ from uuid import uuid4
 class RequestGroup:
     call_id: str = field(default_factory=lambda: uuid4().hex)
     attempts: int = 0
+    profile_name: str | None = None
 
 
 _observer = ContextVar("model_request_observer", default=None)
@@ -46,11 +48,11 @@ def emit_request_event(kind, payload):
 
 
 @contextmanager
-def request_group(on_retry, *, enabled):
+def request_group(on_retry, *, enabled, profile_name=None):
     if not enabled or _observer.get() is None:
         yield on_retry
         return
-    group = RequestGroup()
+    group = RequestGroup(profile_name=profile_name)
     token = _group.set(group)
 
     def report_retry(attempt, delay, error):
@@ -70,9 +72,13 @@ def request_group(on_retry, *, enabled):
 def start_request():
     if _observer.get() is None:
         return None
-    group = _group.get() or RequestGroup()
+    routed_group = _group.get()
+    group = routed_group or RequestGroup()
     group.attempts += 1
-    return {"call_id": group.call_id, "attempt": group.attempts}
+    audit = {"call_id": group.call_id, "attempt": group.attempts}
+    if routed_group is not None:
+        audit["profile_name"] = group.profile_name
+    return audit
 
 
 def record_attempt(**fields):
@@ -80,6 +86,21 @@ def record_attempt(**fields):
     if attempt is not None:
         attempt.update({key: value for key, value in fields.items()
                         if isinstance(value, (str, int))})
+
+
+def _gateway_id(base_url):
+    if base_url is None:
+        return None
+    try:
+        url = urlsplit(str(base_url))
+        host, port = url.hostname, url.port
+    except ValueError:
+        return None
+    if not host:
+        return None
+    if ":" in host:  # Keep IPv6 and port unambiguous.
+        host = f"[{host}]"
+    return f"{host}:{port}" if port is not None else host
 
 
 class ResponsesRequestPrefix:
@@ -94,7 +115,7 @@ class ResponsesRequestPrefix:
         return json.dumps(value, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
 
     @classmethod
-    def fixed_prefix(cls, params):
+    def _fixed_parts(cls, params):
         inputs = params["input"]
         fixed_count = next((i for i, item in enumerate(inputs)
                             if item.get("role") not in {"developer", "system"}), len(inputs))
@@ -102,10 +123,15 @@ class ResponsesRequestPrefix:
             "model", "instructions", "tools", "reasoning", "tool_choice", "prompt_cache_key",
         ) if key in params}
         fixed["input"] = inputs[:fixed_count]
+        return fixed_count, fixed
+
+    @classmethod
+    def fixed_prefix(cls, params):
+        fixed_count, fixed = cls._fixed_parts(params)
         return fixed_count, hashlib.sha256(cls._encode(fixed)).hexdigest()
 
     def describe(self, params):
-        fixed_count, fixed_digest = self.fixed_prefix(params)
+        fixed_count, fixed = self._fixed_parts(params)
         encoded = [self._encode(item) for item in params["input"]]
         digests = tuple(hashlib.sha256(item).digest() for item in encoded)
         with self._lock:
@@ -116,15 +142,25 @@ class ResponsesRequestPrefix:
             "input_items": len(encoded),
             "input_bytes": 2 + sum(map(len, encoded)) + max(0, len(encoded) - 1),
             "fixed_prefix_items": fixed_count,
-            "fixed_prefix_sha256": fixed_digest,
+            "fixed_prefix_sha256": hashlib.sha256(self._encode(fixed)).hexdigest(),
+            "fixed_prefix_parts_sha256": {
+                key: hashlib.sha256(self._encode(value)).hexdigest() for key, value in fixed.items()
+            },
             "previous_input_items": len(previous) if previous else None,
             "common_input_prefix_items": common if previous else None,
         }
 
-    def record(self, params):
+    def record(self, params, *, base_url):
         attempt = _attempt.get()
         if attempt is not None:
-            attempt.update(self.describe(params))
+            key = params.get("prompt_cache_key")
+            attempt.update(
+                self.describe(params),
+                gateway_id=_gateway_id(base_url),
+                prompt_cache_key_sent="prompt_cache_key" in params,
+                prompt_cache_key_sha256=hashlib.sha256(key.encode("utf-8")).hexdigest()
+                if key is not None else None,
+            )
 
 
 def audited_request(method):
@@ -135,6 +171,7 @@ def audited_request(method):
         if audit is None:
             return method(adapter, *args, **kwargs)
         cfg = adapter._cfg
+        audit.setdefault("profile_name", cfg.profile_name)
         audit.update(provider=cfg.provider, model=adapter.model,
                      reasoning_effort=kwargs.get("reasoning_effort_override") or cfg.reasoning_effort,
                      status="failed", request_id=None, response_id=None,

@@ -9,11 +9,13 @@ from contextvars import copy_context
 
 from app.agent.cancel import Cancelled
 from app.models.protocol import ToolResult
-from app.tools.output_budget import TOOL_OUTPUT_MAX_CHARS, fits_output, truncate_tool_output
+from app.tools.output_budget import (TOOL_OUTPUT_MAX_CHARS, TOOL_OUTPUT_MAX_TOKENS, fit_prefix, fits_output,
+                                     truncate_tool_output)
 from app.tools.registry import _deferred_audits
 
 EXPLORATION_TOOLS = frozenset({"code_search", "list_dir", "read_file", "read_files"})
 EXPLORATION_BATCH_CHARS = 12_000
+EXPLORATION_BATCH_TOKENS = TOOL_OUTPUT_MAX_TOKENS
 
 
 def signature(call):
@@ -33,6 +35,8 @@ class ToolCallBatch:
         exploration_count = sum(call.name in EXPLORATION_TOOLS for call in calls)
         self.exploration_allowance = (EXPLORATION_BATCH_CHARS // exploration_count
                                       if exploration_count > 1 else None)
+        self.exploration_token_allowance = (EXPLORATION_BATCH_TOKENS // exploration_count if exploration_count > 1
+                                            else TOOL_OUTPUT_MAX_TOKENS)
         self.limit = getattr(tools, "max_parallel_tools", 4)
         if len({call.id for call in calls}) != len(calls):
             self.limit = 1
@@ -84,7 +88,7 @@ class ToolCallBatch:
     def limit_exploration_output(self, call, output, is_error):
         allowance = self.exploration_allowance
         if (allowance is None or call.name not in EXPLORATION_TOOLS or is_error
-                or len(output) <= allowance):
+                or fits_output(output, allowance, max_tokens=self.exploration_token_allowance)):
             return output
         notice = "[本轮探索输出达到共享上限；需要时缩小范围重读]"
         if self.tools.get("read_tool_output") is not None:
@@ -93,12 +97,15 @@ class ToolCallBatch:
             if output_id:
                 notice = "[本轮探索输出达到共享上限] " + output_reference(output_id)
         if call.name in {"code_search", "read_files"}:
-            return self._limit_exploration_json(call.name, output, allowance, notice)
+            return self._limit_exploration_json(call.name, output, allowance, notice,
+                                                max_tokens=self.exploration_token_allowance)
         preview = output[:max(0, allowance - len(notice) - 1)]
         # Keep the preview on whole lines when possible.
         preview = preview.rsplit("\n", 1)[0] if "\n" in preview else preview
         bounded = f"{preview}\n{notice}" if preview else notice[:allowance]
-        return bounded if fits_output(bounded, allowance) else truncate_tool_output(output, allowance, reference=notice)
+        if fits_output(bounded, allowance, max_tokens=self.exploration_token_allowance):
+            return bounded
+        return truncate_tool_output(output, allowance, reference=notice, max_tokens=self.exploration_token_allowance)
 
     def limit_output(self, call, output, is_error):
         output = self.limit_exploration_output(call, output, is_error)
@@ -113,14 +120,17 @@ class ToolCallBatch:
         return truncate_tool_output(output, reference=reference)
 
     @staticmethod
-    def _limit_exploration_json(name, output, allowance, notice):
+    def _limit_exploration_json(name, output, allowance, notice, *, max_tokens=TOOL_OUTPUT_MAX_TOKENS):
+        def bounded_notice():
+            return fit_prefix(notice[:allowance], lambda text: fits_output(text, allowance, max_tokens=max_tokens))
+
         try:
             data = json.loads(output)
         except ValueError:
-            return notice[:allowance]
+            return bounded_notice()
         entries_key = "matches" if name == "code_search" else "files"
         if not isinstance(data, dict) or not isinstance(data.get(entries_key), list):
-            return notice[:allowance]
+            return bounded_notice()
         data["truncated"] = True
         data["batch_notice"] = notice
         entries = data[entries_key]
@@ -128,10 +138,10 @@ class ToolCallBatch:
             if name == "code_search":
                 data["count"] = len(entries)
             encoded = json.dumps(data, ensure_ascii=False, separators=(",", ":"))
-            if fits_output(encoded, allowance):
+            if fits_output(encoded, allowance, max_tokens=max_tokens):
                 return encoded
             if not entries:
-                return notice[:allowance]
+                return bounded_notice()
             omitted = entries.pop()
             if name == "read_files":
                 data["pending_indices"][:0] = [omitted["index"], *omitted.get("covered_indices", [])]

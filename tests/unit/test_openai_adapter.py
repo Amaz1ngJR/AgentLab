@@ -1341,3 +1341,48 @@ def test_classified_stream_error_is_preserved_without_rewrapping(retryable):
             adapter.create_message([{"role": "user", "content": "hello"}], _use_raw_stream=True)
     assert caught.value is original
     assert caught.value.retryable is retryable
+
+
+def test_profile_switch_records_request_prefix_diagnostics():
+    import hashlib
+    import json
+    from types import SimpleNamespace
+
+    from app.models.request_audit import (
+        ResponsesRequestPrefix, audited_request, observe_model_requests, request_group,
+    )
+
+    prefix = ResponsesRequestPrefix()
+    adapter = SimpleNamespace(_cfg=_cfg(), model="gpt-5")
+    fixed_input = [{"role": "developer", "content": "Fixed context"}]
+    params = {"model": adapter.model, "input": [*fixed_input, {"role": "user", "content": "First"}]}
+    key = "shared-group"
+    events = []
+
+    @audited_request
+    def send(adapter, params, *, base_url):
+        prefix.record(params, base_url=base_url)
+        return SimpleNamespace(actual_model=adapter.model)
+
+    with observe_model_requests(lambda kind, data: events.append((kind, data))):
+        with request_group(None, enabled=True, profile_name="primary"):
+            send(adapter, dict(params, prompt_cache_key=key), base_url="https://one.example:8443/v1")
+        with request_group(None, enabled=True, profile_name="secondary"):
+            send(adapter, dict(params, input=[*fixed_input, {"role": "user", "content": "Second"}]),
+                 base_url="https://two.example/responses")
+
+    assert [kind for kind, _ in events] == ["model.request.finished"] * 2
+    first, second = [data for _, data in events]
+    assert (first["profile_name"], first["gateway_id"]) == ("primary", "one.example:8443")
+    assert (second["profile_name"], second["gateway_id"]) == ("secondary", "two.example")
+    assert first["prompt_cache_key_sent"] is True
+    assert first["prompt_cache_key_sha256"] == hashlib.sha256(key.encode()).hexdigest()
+    assert second["prompt_cache_key_sent"] is False
+    assert second["prompt_cache_key_sha256"] is None
+
+    def part_hash(value):
+        return hashlib.sha256(json.dumps(value, separators=(",", ":")).encode()).hexdigest()
+
+    fixed_hashes = {"model": part_hash(adapter.model), "input": part_hash(fixed_input)}
+    assert first["fixed_prefix_parts_sha256"] == dict(fixed_hashes, prompt_cache_key=part_hash(key))
+    assert second["fixed_prefix_parts_sha256"] == fixed_hashes

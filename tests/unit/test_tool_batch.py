@@ -10,7 +10,7 @@ from app.agent.executor import Executor
 from app.agent.runtime import AgentSession
 from app.agent.tasks import Task
 from app.models.protocol import ModelResponse, ToolCall
-from app.tools.registry import Tool, ToolRegistry, ToolExecutionError
+from app.tools.registry import ProcessFailure, Tool, ToolRegistry
 from tests.support.runtime import FakeRouter, _resp_text
 
 
@@ -60,6 +60,7 @@ def test_independent_reads_overlap_and_results_audits_stay_ordered_on_owner(path
 
 @pytest.mark.parametrize("path", ["session", "executor"])
 def test_exploration_response_shares_budget_and_preserves_recoverable_results(path, tmp_path, monkeypatch):
+    from app.agent.context_budget import estimate_tokens
     from app.tools.builtin.tool_output import READ_TOOL_OUTPUT
     from app.tools.output_archive import read_output
 
@@ -76,6 +77,7 @@ def test_exploration_response_shares_budget_and_preserves_recoverable_results(pa
     ])
     outputs = [result["content"] for result in results(messages)]
     assert sum(map(len, outputs)) <= 12_000
+    assert sum(map(estimate_tokens, outputs)) <= 3_200
     search = json.loads(outputs[1])
     assert search["truncated"] and 0 < search["count"] == len(search["matches"]) < len(matches)
     out_id = outputs[0].split("完整输出: ")[1].split("；")[0]
@@ -124,14 +126,14 @@ def test_unmarked_or_approval_reads_remain_serial(path, approval, parallel):
     assert peak == 1
 
 
-def test_executor_error_preserves_real_sibling_results_and_stops_before_write():
+def test_executor_process_failure_preserves_real_sibling_results_and_stops_before_write():
     registry = ToolRegistry()
     barrier = threading.Barrier(3)
     writes = []
     def read(args):
         barrier.wait(timeout=2)
         if args["n"] == 0:
-            raise ToolExecutionError("failed read")
+            raise ProcessFailure("failed read")
         return f"actual {args['n']}"
     register(registry, "read", read)
     register(registry, "write", lambda args: writes.append(args) or "write", risk="write")

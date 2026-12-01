@@ -146,7 +146,10 @@ def test_auto_shell_timeout_continues_batch_and_returns_error_to_model(tmp_path,
         if mode == "direct":
             session = AgentSession(model, tools, mode="direct")
             session.enable_auto_execute()
-            assert session.chat("总结执行结果", cancel=token) == "recovered"
+            answer = session.chat("总结执行结果", cancel=token)
+            # 超时已回灌给模型并继续执行;最终答复仍如实附带这次失败。
+            assert answer.startswith("recovered")
+            assert "命令工具报错：timeout: command exceeded 180s" in answer
             assert session.last_run_status == "completed"
         else:
             result = Executor(model, tools).run_task(

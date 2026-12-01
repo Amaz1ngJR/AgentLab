@@ -1131,6 +1131,35 @@ def test_scoped_executor_cannot_require_shell(tmp_path):
         m.finish()
 
 
+def test_scoped_executor_only_advertises_usable_tools_and_bounded_defaults(tmp_path):
+    data = {}
+
+    class Child(FakeRouter):
+        def create_message(self, messages, **kwargs):
+            if kwargs.get("tools"):
+                first = "tools" not in data
+                data["tools"] = {tool["name"] for tool in kwargs["tools"]}
+                if first:
+                    return ModelResponse("", [ToolCall("edit", "edit_file", {"path": "app/file.txt"})], {}, [])
+            return response("completed")
+
+    class Parent(ForkRouter):
+        def fork(self):
+            return Child([])
+
+    m = manager(tmp_path, model_rounds=200, tool_calls=200)
+    m.llm = Parent([])
+    try:
+        sid = m.spawn("实现局部改动", role="executor", file_scope=["app"],
+                      allowed_tools=["shell", "read_file", "edit_file"])["child_run_id"]
+        assert m.wait([sid], 2)["agents"][0]["status"] == "succeeded"
+        assert data["tools"] == {"read_file", "edit_file"}
+        assert m.children[sid].spec.max_steps == 24
+        assert m.children[sid].spec.max_tool_calls == 32
+    finally:
+        m.finish()
+
+
 @pytest.mark.parametrize("legacy", [False, True])
 def test_context_diagnostics_survive_restore_without_rebilling(tmp_path, legacy):
     m = manager(tmp_path)

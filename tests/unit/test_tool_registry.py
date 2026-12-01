@@ -142,6 +142,32 @@ def test_registry_audits_executor_error():
     assert events[0].is_error is True
 
 
+def test_only_process_failures_are_fatal():
+    """普通工具错误可回灌给模型;超时/进程异常才标记为任务级失败。"""
+    from app.tools.registry import ProcessFailure
+
+    def ordinary(_):
+        raise ValueError("bad input")
+
+    def broken_process(_):
+        raise ProcessFailure("timeout: command exceeded 30s")
+
+    registry = ToolRegistry()
+    registry.register(_descriptor(name="ordinary", executor=ordinary))
+    registry.register(_descriptor(name="broken", executor=broken_process))
+
+    ordinary_outcome = registry.execute("ordinary", {})
+    broken_outcome = registry.execute("broken", {})
+    missing = registry.execute("nope", {})
+
+    assert ordinary_outcome.is_error and not ordinary_outcome.fatal
+    assert broken_outcome.is_error and broken_outcome.fatal
+    assert missing.is_error and not missing.fatal
+    # 仍是二元组:解包、下标、比较都不变。
+    assert ordinary_outcome == ("ValueError: bad input", True)
+    assert broken_outcome[0].startswith("timeout:")
+
+
 
 
 def test_registry_filters_visible_schemas_without_restricting_execution():

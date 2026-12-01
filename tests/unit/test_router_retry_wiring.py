@@ -280,3 +280,53 @@ def test_upstream_failed_event_retries_and_discards_partial_output(code):
     assert adapter.calls == 2
     assert len(retries) == 1 and discards == ["ProviderStreamError"]
     assert response.text == adapter.full == "".join(chunks)
+
+
+def _text_response() -> ModelResponse:
+    return ModelResponse(text="ok", tool_calls=[], usage={}, provider_payload=[])
+
+
+_ONE_TOOL = [{"name": "echo", "description": "", "input_schema": {"type": "object"}}]
+
+
+def test_require_tool_reaches_only_adapters_that_declare_it():
+    """require_tool 是可选能力：不支持的适配器照常请求，由调用方的纠正消息兜底。"""
+    seen = {}
+
+    class Plain:
+        provider, model = "fake", "fake-model"
+
+        def create_message(self, messages, tools=None, system=None, temperature=None, max_tokens=None,
+                           on_progress=None, on_text_delta=None, on_thinking_delta=None):
+            seen["plain"] = True
+            return _text_response()
+
+    class Forcing:
+        provider, model = "fake", "fake-model"
+
+        def create_message(self, messages, tools=None, system=None, temperature=None, max_tokens=None,
+                           on_progress=None, on_text_delta=None, on_thinking_delta=None, require_tool=False):
+            seen["forcing"] = require_tool
+            return _text_response()
+
+    history = [{"role": "user", "content": "run"}]
+    assert make_router(Plain()).create_message(history, tools=_ONE_TOOL, require_tool=True).text == "ok"
+    assert make_router(Forcing()).create_message(history, tools=_ONE_TOOL, require_tool=True).text == "ok"
+    assert seen == {"plain": True, "forcing": True}
+    # Without tools there is nothing to require.
+    make_router(Forcing()).create_message(history, require_tool=True)
+    assert seen["forcing"] is False
+
+
+def test_only_the_chatgpt_adapter_implements_require_tool():
+    """记录不对称：其它 provider 的强制重试只是一条普通纠正消息。新增支持时同步更新文档。"""
+    from app.models.anthropic_adapter import AnthropicAdapter
+    from app.models.chatgpt_adapter import ChatGPTAdapter
+    from app.models.compatible_adapter import OpenAICompatibleAdapter
+    from app.models.openai_adapter import OpenAIAdapter
+    from app.models.router import _accepts_keyword
+
+    supported = {adapter.__name__ for adapter in (AnthropicAdapter, ChatGPTAdapter, OpenAIAdapter,
+                                                  OpenAICompatibleAdapter)
+                 if _accepts_keyword(adapter.create_message, "require_tool")}
+    assert supported == {"ChatGPTAdapter"}

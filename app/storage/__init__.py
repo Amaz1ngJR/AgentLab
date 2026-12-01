@@ -924,6 +924,29 @@ class Storage:
             with self._tx() as con:
                 self._insert_runtime_event(con, event)
 
+    def list_request_stats(self, thread_id: str, limit: int = 15) -> list[dict]:
+        fields = (
+            "provider", "actual_model", "status", "transport", "error_code",
+            "profile_name", "gateway_id", "prompt_cache_key_sent", "prompt_cache_key_sha256",
+            "input_tokens", "cached_tokens", "output_tokens", "fixed_prefix_sha256",
+            "fixed_prefix_parts_sha256",
+            "common_input_prefix_items", "input_items", "sent_input_items", "full_context_reason",
+        )
+        rows = self._con.execute(
+            """SELECT sequence,turn_id,timestamp,payload_json
+               FROM runtime_events
+               WHERE thread_id=? AND kind='model.request.finished'
+               ORDER BY sequence DESC LIMIT ?""",
+            (thread_id, max(1, min(limit, 30))),
+        )
+        result = []
+        for row in rows:
+            event = dict(row)
+            payload = json.loads(event.pop("payload_json"))
+            event.update({field: payload.get(field) for field in fields})
+            result.append(event)
+        return result
+
     def list_runtime_events(
         self,
         thread_id: str,

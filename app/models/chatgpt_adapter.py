@@ -4,6 +4,7 @@ from __future__ import annotations
 import copy
 from contextlib import ExitStack, contextmanager, suppress
 import json
+import re
 from threading import Lock
 
 from app.agent.cancel import close_on_cancel
@@ -74,6 +75,7 @@ class ChatGPTAdapter:
         self._websocket_scoped_turn = None
         self._rejected_reasoning_ids: set[str] = set()
         self._save_rejected_reasoning = None
+        self._required_mode_rejected = False
 
     replays_encrypted_reasoning = True
 
@@ -342,8 +344,8 @@ class ChatGPTAdapter:
                 item["namespace"] = namespaces[item["call_id"]]
         return inputs
 
-    def _params(self, messages, tools, system, effort):
-        from app.models.append_prefix import INSTRUCTION, tool_bindings
+    def _params(self, messages, tools, system, effort, *, require_tool=False):
+        from app.models.append_prefix import INSTRUCTION, definitions_in, tool_bindings, wire_definition
         stable = any(m.get(INSTRUCTION) for m in messages)
         params = dict(model=self.model, input=_repair_responses_tool_pairs(self._input_items(messages)),
                       store=False, stream=True)
@@ -352,12 +354,30 @@ class ChatGPTAdapter:
         if effort:
             params["reasoning"] = {"effort": effort}
         if stable:
-            params["tool_choice"] = ({"type": "allowed_tools", "mode": "auto",
-                "tools": [{"type": "function", "name": name} for name in tool_bindings(messages, tools)]} if tools else "none")
+            bindings = tool_bindings(messages, tools)
+            if require_tool and bindings:
+                # The gateway validates required mode against top-level tools.
+                # Move only the active definitions on this request, preserving
+                # their wire names and the append-only local history.
+                definitions = definitions_in(messages)
+                params["tools"] = [wire_definition(tool, definitions) for tool in tools]
+                inputs = []
+                for item in params["input"]:
+                    if item.get("type") == "additional_tools":
+                        remaining = [tool for tool in item["tools"] if tool["name"] not in bindings]
+                        if remaining:
+                            inputs.append({**item, "tools": remaining})
+                    else:
+                        inputs.append(item)
+                params["input"] = inputs
+            params["tool_choice"] = ({"type": "allowed_tools", "mode": "required" if require_tool else "auto",
+                "tools": [{"type": "function", "name": name} for name in bindings]} if bindings else "none")
         elif tools:
             params["tools"] = [{"type": "namespace", "name": NAMESPACE,
                 "description": "AgentLab local tools, subject to user approval.",
                 "tools": [_to_responses_tool(t) for t in tools]}]
+            if require_tool:
+                params["tool_choice"] = "required"
         return params
 
     def _recover_encrypted_history(self, code, status, params, audit):
@@ -380,15 +400,32 @@ class ChatGPTAdapter:
                     audit["reasoning_recovery_persist_failed"] = True
         return True
 
+    def _degrade_required_mode(self, required, status, param, audit):
+        """Required mode re-declares the active tools at the top level; whether the
+        gateway accepts that next to the history's declarations is its call. On an
+        explicit tools validation error, stop asking for it: the retry and later
+        requests use the proven auto shape, and the caller's correction message
+        still tells the model to call the tool."""
+        if not required or status not in {None, 400} or not isinstance(param, str):
+            return False
+        if re.split(r"[.\[]", param, maxsplit=1)[0] not in {"tools", "tool_choice"}:
+            return False
+        self._required_mode_rejected = True
+        if audit is not None:
+            audit["required_tool_choice_rejected"] = True
+        return True
+
     def chat(self, messages, temperature=None):
         return self.create_message(messages).text
 
     def create_message(self, messages, tools=None, system=None, temperature=None,
                        max_tokens=None, on_progress=None, on_text_delta=None,
-                       on_thinking_delta=None, cancel=None, reasoning_effort_override=None):
+                       on_thinking_delta=None, cancel=None, reasoning_effort_override=None, require_tool=False):
         from openai import APIStatusError
+        required = bool(require_tool and tools and not self._required_mode_rejected)
         params = self._params(messages, tools, system,
-                              reasoning_effort_override or self._cfg.reasoning_effort)
+                              reasoning_effort_override or self._cfg.reasoning_effort,
+                              require_tool=required)
         progress = StreamingTokenProgress(on_progress, 0)
         progress.emit(force=True)
         final = None
@@ -441,12 +478,14 @@ class ChatGPTAdapter:
                                 "previous_response_not_found", "websocket_connection_limit_reached",
                             }
                             # A successful HTTP handshake does not set the status of a stream error.
-                            recovered = self._recover_encrypted_history(code, event_status, params, audit)
+                            param = _error_field(error, "param") or _error_field(event, "param")
+                            recovered = (self._recover_encrypted_history(code, event_status, params, audit)
+                                         or self._degrade_required_mode(required, event_status, param, audit))
                             if transport == "websocket" and (recovered or code == "websocket_connection_limit_reached"):
                                 with suppress(Exception):
                                     self._websocket.close()
                             raise ChatGPTError(code, status=http_status, request_id=request_id,
-                                param=_error_field(error, "param") or _error_field(event, "param"),
+                                param=param,
                                 detail=_error_field(error, "message") or _error_field(event, "message"),
                                 retryable=retryable or recovered)
                         if kind == "response.output_text.delta":
@@ -486,10 +525,12 @@ class ChatGPTAdapter:
             if not code and exc.status_code == 429:
                 code = "rate_limit_exceeded"
             error_code = code or "admission_denied"
-            recovered = self._recover_encrypted_history(error_code, http_status, params, audit)
+            param = error.get("param") if isinstance(error, dict) else None
+            recovered = (self._recover_encrypted_history(error_code, http_status, params, audit)
+                         or self._degrade_required_mode(required, http_status, param, audit))
             raise ChatGPTError(error_code, status=exc.status_code,
                                request_id=exc.request_id,
-                               param=error.get("param") if isinstance(error, dict) else None,
+                               param=param,
                                retry_after=_retry_after(exc), retryable=recovered) from None
         except Exception as exc:
             error_code = getattr(exc, "code", None) or type(exc).__name__
