@@ -52,6 +52,7 @@ def make_todo_write_tool(store: TaskStore) -> Tool:
         description=(
             "维护复杂任务的清单。只有任务状态实质变化时才更新；能与实际工具操作一起调用时，"
             "把清单更新放在同一批工具调用里。"
+            "可先探索，再按新证据拆分；新增、移除或改写任务时，用 reason 简述依据。"
             "每次调用会用 tasks 参数完整替换整个清单(不是增量更新),"
             "所以要把所有任务一并传入,包括已完成的。"
             f"status 取值: {PENDING} / {IN_PROGRESS} / {COMPLETED}。"
@@ -60,6 +61,11 @@ def make_todo_write_tool(store: TaskStore) -> Tool:
         input_schema={
             "type": "object",
             "properties": {
+                "reason": {
+                    "type": "string",
+                    "maxLength": 160,
+                    "description": "新增或调整计划的依据；仅更新状态时省略。",
+                },
                 "tasks": {
                     "type": "array",
                     "description": "完整的任务列表,顺序即显示顺序",

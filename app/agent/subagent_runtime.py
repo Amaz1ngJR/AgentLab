@@ -323,6 +323,11 @@ class SubagentRuntimeFactory:
                 child.messages.append({"role": "user", "content": self.parent_context})
         if self.preserve_system:
             child._system = self.parent_system
+        instruction = spec.instruction
+        if spec.file_scope:
+            paths = "\n".join(f"- {path}" for path in spec.file_scope)
+            instruction += ("\n\n本次委派允许写入的路径：\n" + paths
+                            + "\n若目标必须写到其他路径，请向父级说明所需路径。")
         from app.models.codex_turn import codex_turn_scope
         try:
             with cancel.callback(child_cancel.cancel), use_workspace_root(workspace), codex_turn_scope():
@@ -331,7 +336,7 @@ class SubagentRuntimeFactory:
                 if self.lightweight:
                     from app.agent.tasks import Task
                     from app.agent.executor import Executor
-                    task = Task(spec.subagent_id, spec.instruction)
+                    task = Task(spec.subagent_id, instruction)
                     while True:
                         outcome = Executor(model, child_tools, child._approval, on_event=forward,
                                            context_manager=context).run_task(
@@ -353,7 +358,7 @@ class SubagentRuntimeFactory:
                             raise Cancelled("budget_exhausted: accepted steering requires another model round: "
                                             + "\n".join(pending))
                 else:
-                    output = child.run(spec.instruction, cancel=child_cancel, auto_execute=False)
+                    output = child.run(instruction, cancel=child_cancel, auto_execute=False)
         except (Cancelled, KeyboardInterrupt) as exc:
             child.last_run_status = "cancelled"
             child.last_run_error = str(exc) or "子运行已取消"

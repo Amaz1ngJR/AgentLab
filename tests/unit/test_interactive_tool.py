@@ -300,6 +300,32 @@ def test_exec_command_returns_exit_code_and_removes_completed_session(tmp_path, 
         manager.close_all()
 
 
+def test_batch_poll_waits_through_progress_until_process_exits(tmp_path, command_backend):
+    from app.config.loader import use_workspace_root
+
+    manager = PtySessionManager(str(tmp_path))
+    tools = _tools(manager)
+    command = (
+        "Write-Output 'starting'; Start-Sleep -Milliseconds 500; Write-Output 'done'; exit 7"
+        if os.name == "nt" else "printf 'starting\n'; sleep 0.5; printf 'done\n'; exit 7"
+    )
+    try:
+        with use_workspace_root(tmp_path):
+            started = json.loads(tools["exec_command"].executor({
+                "command": command, "yield_time_ms": 5,
+            }))
+            assert started["status"] == "running"
+            result = json.loads(tools["write_stdin"].executor({
+                "session_id": started["session_id"], "yield_time_ms": 5,
+            }))
+        assert result["status"] == "exited"
+        assert result["exit_code"] == 7
+        assert [line for key in (started, result) for line in key["output"].splitlines()] == ["starting", "done"]
+        assert manager.list() == []
+    finally:
+        manager.close_all()
+
+
 @pytest.mark.parametrize(("tool_name", "running", "max_tokens", "text"), [
     ("exec_command", True, 3200, "中" * 3600),
     ("write_stdin", False, 3200, "中\\\t" * 1800),
@@ -365,7 +391,7 @@ def test_command_session_poll_and_stdin_share_approval_and_process(tmp_path, com
             assert started["status"] == "running"
             assert command_tools <= {t["name"] for t in registry.schemas_for_task("继续")}
             sid = started["session_id"]
-            poll = {"session_id": sid, "yield_time_ms": 1500}
+            poll = {"session_id": sid, "yield_time_ms": 1500, "wait_for_exit": False}
             raw, error = registry.execute("write_stdin", poll)
             assert not error
             waiting = json.loads(raw)
@@ -381,7 +407,8 @@ def test_command_session_poll_and_stdin_share_approval_and_process(tmp_path, com
         manager.close_all()
 
 
-def test_cancel_command_session_releases_manager_entry(tmp_path, command_backend):
+@pytest.mark.parametrize("cancel_while_polling", [False, True])
+def test_cancel_command_session_releases_manager_entry(tmp_path, command_backend, cancel_while_polling):
     from app.agent.cancel import CancelToken, Cancelled
     from app.config.loader import use_workspace_root
     from app.tools.registry import ToolRegistry
@@ -392,12 +419,21 @@ def test_cancel_command_session_releases_manager_entry(tmp_path, command_backend
         registry.register(tool)
     token = CancelToken()
     timer = threading.Timer(0.15, token.cancel)
-    timer.start()
     try:
-        with use_workspace_root(tmp_path), pytest.raises(Cancelled):
+        with use_workspace_root(tmp_path):
             command = "Start-Sleep -Seconds 30" if os.name == "nt" else "sleep 30"
-            registry.execute("exec_command", {"command": command, "yield_time_ms": 10000},
-                             approved_action="exec_command", cancel=token)
+            if cancel_while_polling:
+                started, error = registry.execute("exec_command", {"command": command, "yield_time_ms": 5},
+                                                  approved_action="exec_command")
+                assert not error
+                tool_name = "write_stdin"
+                args = {"session_id": json.loads(started)["session_id"], "yield_time_ms": 5}
+            else:
+                tool_name = "exec_command"
+                args = {"command": command, "wait_for_exit": True}
+            timer.start()
+            with pytest.raises(Cancelled):
+                registry.execute(tool_name, args, approved_action="exec_command", cancel=token)
         assert manager.list() == []
     finally:
         timer.cancel()

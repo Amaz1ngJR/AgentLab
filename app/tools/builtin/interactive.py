@@ -41,7 +41,7 @@ import threading
 import time
 
 from app.agent.context_budget import estimate_tokens
-from app.agent.terminal_execution import record_session_state
+from app.agent.terminal_execution import record_missing_session, record_session_state
 from app.tools.builtin.command_pipes import PipeCommandSession
 from app.tools.output_budget import OUTPUT_TOKEN_LIMIT_SCHEMA, fit_prefix, fits_output, truncate_tool_output
 from app.util.process_sandbox import ProcessSandboxError, sandbox_command
@@ -61,6 +61,7 @@ DEFAULT_OPEN_TIMEOUT = 45
 DEFAULT_SEND_TIMEOUT = 30
 DEFAULT_PROCESS_WAIT = 120
 MAX_PROCESS_WAIT = 300
+BATCH_WAIT_MS = 60_000
 
 # 清 ANSI 转义码(颜色、光标移动);交互式程序的提示符常带大量颜色码。
 _ANSI_RE = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]|\x1b[()][0-9A-Za-z]|\x1b[=>]")
@@ -365,7 +366,10 @@ def make_terminal_tools(manager: PtySessionManager) -> list:
             _, session = manager.open_argv(_build_argv(command), cwd=str(cwd))
         except (OSError, ProcessSandboxError) as exc:
             raise ProcessFailure(f"failed to start command: {exc}") from exc
-        return collect(session, args.get("yield_time_ms", 1000), args.get("max_output_tokens"))
+        wait_ms = args.get("yield_time_ms", 1000)
+        if args.get("wait_for_exit"):
+            wait_ms = max(BATCH_WAIT_MS, wait_ms)
+        return collect(session, wait_ms, args.get("max_output_tokens"))
 
     def write_stdin(args: dict) -> str:
         sid = args["session_id"]
@@ -383,7 +387,12 @@ def make_terminal_tools(manager: PtySessionManager) -> list:
                 manager.close(sid)
                 raise ProcessFailure(f"failed to write stdin: {exc}") from exc
         default_wait = 250 if chars else 10000
-        return collect(session, min(args.get("yield_time_ms", default_wait), 30000 if chars else 300000),
+        wait_ms = args.get("yield_time_ms", default_wait)
+        if not chars and args.get("wait_for_exit", True):
+            # Keep draining progress output inside the tool until exit or the
+            # wait window ends, even if the model asks for a short poll.
+            wait_ms = max(BATCH_WAIT_MS, wait_ms)
+        return collect(session, min(wait_ms, 30000 if chars else 300000),
                        args.get("max_output_tokens"))
 
     def process_status(session: PtySession | PipeCommandSession) -> str:
@@ -445,6 +454,7 @@ def make_terminal_tools(manager: PtySessionManager) -> list:
             return "refused: 缺少 session_id"
         session = manager.get(sid)
         if session is None:
+            record_missing_session(sid)
             return f"refused: 未知 session_id '{sid}'(用 terminal_list 查看活跃会话)"
         data = args.get("input", "" if session.wait_for_exit else None)
         if data is None:
@@ -488,6 +498,8 @@ def make_terminal_tools(manager: PtySessionManager) -> list:
         ok = manager.close(sid)
         if session is not None:
             record_session_state(sid, False, session.exit_code, executed=False)
+        else:
+            record_missing_session(sid)
         return f"已关闭 session {sid}" if ok else f"未知 session_id '{sid}'"
 
     def _list(args: dict) -> str:
@@ -633,13 +645,15 @@ def make_terminal_tools(manager: PtySessionManager) -> list:
             name="exec_command",
             description=("执行命令并返回退出码或活跃 session_id。"
                          "Windows 使用 PowerShell，启用系统沙箱时使用 WSL2 Bash。"
-                         "短命令直接获取输出；长任务用 write_stdin 空输入继续等待。"
+                         "构建、测试等非交互命令可设 wait_for_exit=true，让工具在一次调用内等待退出。"
+                         "若返回活跃 session_id，用 write_stdin 空输入继续等待。"
                          "输出截断后可用 read_tool_output 读取完整记录。"),
             input_schema={"type": "object", "properties": {
                 "max_output_tokens": OUTPUT_TOKEN_LIMIT_SCHEMA,
                 "command": {"type": "string", "minLength": 1},
                 "cwd": {"type": "string", "description": "工作目录，默认当前工作区。"},
                 "yield_time_ms": {**wait_schema, "description": "返回前等待的毫秒数，默认 1000。"},
+                "wait_for_exit": {"type": "boolean", "description": "为非交互命令启用至少 60 秒的等待窗口，进程退出即返回。"},
             }, "required": ["command"], "additionalProperties": False},
             executor=exec_command, risk="execute", target_type="process", origin="builtin",
             scope="workspace_or_approved_external", requires_approval=True,
@@ -647,13 +661,15 @@ def make_terminal_tools(manager: PtySessionManager) -> list:
         ),
         Tool(
             name="write_stdin",
-            description=("读取命令会话的新输出或发送字符。空 chars 只等待，默认 10 秒；"
+            description=("读取命令会话的新输出或发送字符。空 chars 默认在工具内等到退出或 60 秒，"
+                         "期间持续读取输出。交互会话只想短读时设 wait_for_exit=false；"
                          "发送时按原样写入，需回车请显式提供换行。可用 terminal_close 停止会话。"),
             input_schema={"type": "object", "properties": {
                 "max_output_tokens": OUTPUT_TOKEN_LIMIT_SCHEMA,
                 "session_id": {"type": "string", "minLength": 1},
                 "chars": {"type": "string", "maxLength": 4096},
                 "yield_time_ms": wait_schema,
+                "wait_for_exit": {"type": "boolean", "description": "只用于空 chars。默认 true，等待窗口至少 60 秒。"},
             }, "required": ["session_id"], "additionalProperties": False},
             executor=write_stdin, risk="execute", target_type="terminal_session", scope="session",
             origin="builtin", requires_approval=False,

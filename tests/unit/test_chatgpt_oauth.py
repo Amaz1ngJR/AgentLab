@@ -587,7 +587,7 @@ def test_direct_terminal_hint_keeps_automatic_tool_choice_on_wire(adapter, monke
     assert first["tool_choice"] == retry["tool_choice"] == last["tool_choice"]
     assert "尚无命令退出记录" in json.dumps(retry["input"], ensure_ascii=False)
     assert {tool["name"] for entry in session.messages if entry.get("type") == "additional_tools"
-            for tool in entry["tools"]} == {"read_request_stats", "exec_command", "write_stdin"}
+            for tool in entry["tools"]} == {"read_request_stats", "exec_command", "write_stdin", "report_progress"}
 
 
 def test_websocket_nested_error_keeps_code_and_redacted_diagnostics(adapter, monkeypatch):
@@ -1641,4 +1641,4 @@ def test_turn_spends_one_required_retry_then_corrects_with_plain_messages(adapte
     # The second correction keeps every tool available and lets the model answer in text.
     assert "tools" not in second_correction
     assert "请用 write_stdin 轮询：p1" in json.dumps(second_correction["input"], ensure_ascii=False)
-    assert len(second_correction["tool_choice"]["tools"]) == 3
+    assert len(second_correction["tool_choice"]["tools"]) == 4

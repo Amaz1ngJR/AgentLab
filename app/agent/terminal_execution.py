@@ -15,6 +15,7 @@ COMMAND_TOOLS = frozenset({"exec_command", "write_stdin", "shell"})
 # Interactive PTY sessions: commands run inside a session with its own lifecycle.
 SESSION_TOOLS = frozenset({"terminal_open", "terminal_send", "terminal_close"})
 EXECUTING_TOOLS = COMMAND_TOOLS | SESSION_TOOLS
+FILE_WRITE_TOOLS = frozenset({"apply_patch", "edit_file", "write_file"})
 # exec_command hands a still-running process to write_stdin; only these two
 # report status as JSON.
 POLL_TOOL = "write_stdin"
@@ -55,10 +56,18 @@ def record_session_state(session_id: str, alive: bool, exit_code: int | None = N
                                 executed=executed)
 
 
+def record_missing_session(session_id: str) -> None:
+    evidence = _receipt.get()
+    if evidence is not None and (session_id in evidence.running or session_id in evidence.untracked):
+        evidence.forget_process(session_id)
+        evidence.last_error = f"会话 {session_id} 已失联，未取得退出状态"
+        evidence.errors.append(evidence.last_error)
+
+
 def _poll_guidance(sessions: dict[str, str]) -> str:
     hints = []
     if command_ids := sorted(sid for sid, tool in sessions.items() if tool == POLL_TOOL):
-        hints.append("请用 write_stdin 轮询：" + ", ".join(command_ids))
+        hints.append("请用 write_stdin 轮询：" + ", ".join(command_ids) + "（空输入等待进程退出）")
     if pty_ids := sorted(sid for sid, tool in sessions.items() if tool == PTY_POLL_TOOL):
         hints.append("请用 terminal_send 空输入轮询（enter=false）：" + ", ".join(pty_ids))
     return "；".join(hints)
@@ -77,10 +86,32 @@ class TerminalExecution:
     expected: bool = False
     last_error: str | None = None
     errors: list[str] = field(default_factory=list)
-    # Sessions an earlier turn left running that this turn does not track. They
-    # are neither blocked nor polled here; the user is told once, so a process
-    # is not silently forgotten when the conversation moves on.
+    # Sessions an earlier turn left running. They do not block unrelated turns
+    # but may be adopted again by an explicit poll or close.
     untracked: dict[str, str] = field(default_factory=dict)
+    file_write_tools: set[str] = field(default_factory=set)
+    integrated_agents: set[str] = field(default_factory=set)
+
+    def facts(self) -> dict:
+        facts = {}
+        if self.file_write_tools:
+            facts["file_write_tools"] = sorted(self.file_write_tools)
+        if self.integrated_agents:
+            facts["integrated_agents"] = sorted(self.integrated_agents)
+        if self.exit_codes:
+            facts["command_exit_codes"] = list(self.exit_codes)
+        if self.running:
+            facts["pending_processes"] = dict(self.running)
+        return facts
+
+    def adopt_process(self, name: str, args: dict) -> None:
+        session_id = args.get("session_id")
+        if isinstance(session_id, str) and name == self.untracked.get(session_id):
+            self.running[session_id] = self.untracked.pop(session_id)
+
+    def forget_process(self, session_id: str) -> None:
+        self.running.pop(session_id, None)
+        self.untracked.pop(session_id, None)
 
     @property
     def exit_code(self) -> int | None:
@@ -113,7 +144,7 @@ class TerminalExecution:
             else:
                 self.interactive_ready = True
         else:
-            self.running.pop(session_id, None)
+            self.forget_process(session_id)
             if exit_code is not None:
                 self.exit_codes.append(exit_code)
 
@@ -184,6 +215,6 @@ class TerminalExecution:
         notes.extend(f"命令退出码为 {code}" for code in dict.fromkeys(self.exit_codes) if code != 0)
         notes.extend("命令工具报错：" + error for error in dict.fromkeys(self.errors))
         if self.untracked:
-            notes.append("上轮结束时仍在运行的进程本轮不再跟踪：" + "、".join(sorted(self.untracked))
-                         + "（如需继续等待输出，" + _poll_guidance(self.untracked) + "，或用 terminal_close 关闭）")
+            notes.append("本轮未等待的进程仍可续接：" + "、".join(sorted(self.untracked))
+                         + "（" + _poll_guidance(self.untracked) + "）")
         return "；".join(notes) if notes else None

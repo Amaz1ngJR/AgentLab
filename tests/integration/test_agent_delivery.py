@@ -4,9 +4,10 @@ import threading
 
 import pytest
 
-from app.agent.agent_manager import AgentManager
+from app.agent.agent_manager import AgentManager, DelegationRegistry
 from app.agent.approval import ApprovalResult, AutoApprove, DenyAll
 from app.agent.cancel import CancelToken
+from app.agent.terminal_execution import TerminalExecution
 from app.models.protocol import ModelResponse, ToolCall
 from app.tools.builtin.files import default_tools
 from app.tools.builtin.shell import SHELL
@@ -32,6 +33,40 @@ def make_manager(git_repo):
 
 def spawn_isolated(manager, *args, **kwargs):
     return manager.spawn(*args, workspace_mode="worktree", **kwargs)
+
+
+def test_shared_writer_without_changes_remains_pending_parent_verification(tmp_path):
+    class NoChangeRouter(FakeRouter):
+        def fork(self):
+            return FakeRouter([
+                ModelResponse("", [ToolCall("r", "read_file", {"path": "child.txt"})], {}, []),
+                response("No edits needed"),
+            ])
+
+    (tmp_path / "child.txt").write_text("already present", encoding="utf-8")
+    manager = make_manager(tmp_path)
+    restored = make_manager(tmp_path)
+    manager.llm = NoChangeRouter([])
+    try:
+        sid = manager.spawn("inspect the existing file", role="executor",
+                            file_scope=["child.txt"])["child_run_id"]
+        result = manager.wait([sid], 3)["agents"][0]
+        assert (result["status"], result["delivery_status"], result["changed_files"]) == (
+            "succeeded", "no_changes", [],
+        )
+        assert sid in manager.pending_adoptions()
+        assert f"{sid}: succeeded/no_changes" in manager.unresolved()
+
+        legacy = manager.records()
+        legacy[0]["delivery_status"] = "applied_unverified"
+        restored.restore_results(legacy, restore_budget=False)
+        assert restored.snapshot(sid)["delivery_status"] == "no_changes"
+        assert sid in restored.pending_adoptions()
+        assert restored.integrate(sid, ["echo verified"], adopt_current=True)["status"] == "parent_verified"
+        assert restored.unresolved() == []
+    finally:
+        manager.finish()
+        restored.finish()
 
 
 @pytest.mark.parametrize("replacement_delivery,scope,accepted", [
@@ -236,10 +271,19 @@ def test_writer_validates_and_integrates_once_without_parent_commit(git_repo):
     sid = spawn_isolated(m, "创建文件", role="executor", file_scope=["child.txt"])["child_run_id"]
     assert m.wait([sid], 3)["agents"][0]["status"] == "succeeded"
     assert not (git_repo / "child.txt").exists()
-    result = m.integrate(sid, ["test -f child.txt"])
-    assert result["status"] == "integrated"
+    evidence = TerminalExecution()
+    registry = DelegationRegistry(m.tools, m, terminal_execution=evidence)
+    result, error = registry.execute("integrate_agent", {"sid": sid, "checks": ["test -f child.txt"]})
+    assert not error
+    assert json.loads(result)["status"] == "integrated"
+    assert evidence.facts()["integrated_agents"] == [sid]
     assert (git_repo / "child.txt").read_text() == "hello"
-    assert m.integrate(sid, ["test -f child.txt"])["already_integrated"]
+    next_turn = TerminalExecution()
+    registry = DelegationRegistry(m.tools, m, terminal_execution=next_turn)
+    result, error = registry.execute("integrate_agent", {"sid": sid, "checks": ["exit 1"]})
+    assert not error
+    assert json.loads(result)["already_integrated"]
+    assert "integrated_agents" not in next_turn.facts()
     m.finish()
 
 
@@ -1173,6 +1217,36 @@ def test_resume_requeues_blocked_delivery_without_rerunning_writer(tmp_path, mon
     assert len(session.child_records) == 1
     assert session.child_records[0]["execution_status"] == "budget_exhausted"
     assert session.child_records[0]["delivery_status"] == "parent_verified"
+
+
+@pytest.mark.parametrize("second_delivery", ["parent_verified", "no_changes"])
+def test_resume_reconciles_legacy_blocker_against_all_child_deliveries(tmp_path, monkeypatch, second_delivery):
+    from app.agent.runtime import AgentSession
+    from app.agent.tasks import BLOCKED, COMPLETED, Task
+    from tests.support.delegation import SnapshotRouter
+
+    monkeypatch.setenv("WORKSPACE_ROOT", str(tmp_path))
+    records, _ = _pending_shared_adoptions(tmp_path)
+    records[0]["delivery_status"] = "parent_verified"
+    records[1]["delivery_status"] = second_delivery
+    llm = SnapshotRouter([_reply_with_payload("已回答当前问题"), _reply_with_payload("已复核剩余任务")])
+    session = AgentSession(llm, make_manager(tmp_path).tools, approval=AutoApprove(), orchestrate=True)
+    session.child_records = records
+    blocker = "委派尚未交付：manifest: succeeded/no_changes; origin: failed/no_changes"
+    task = Task(id="storage", content="核对队列状态", status=BLOCKED, error=blocker)
+    session.task_store.add(task)
+
+    verified = second_delivery == "parent_verified"
+    assert session.chat("解释命令退出码的含义") == "已回答当前问题"
+    assert not session.task_store.turn_tasks()
+    assert task.error == ("" if verified else blocker)
+    session.chat("继续", resume=True)
+
+    assert task.status == (COMPLETED if verified else BLOCKED)
+    assert session.last_run_status == ("completed" if verified else "blocked")
+    assert len(llm.calls) == 1 + int(verified)
+    assert task.error == ("" if verified else blocker)
+    assert len(session.child_records) == 2
 
 
 @pytest.mark.parametrize("stale_completed", [False, True])

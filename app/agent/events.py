@@ -39,6 +39,7 @@ from typing import Any
 MODE_SELECTED = "mode_selected"
 RUN_STARTED = "run_started"
 PLAN_CREATED = "plan_created"
+PLAN_UPDATED = "plan_updated"
 TASK_STARTED = "task_started"
 MESSAGE_DELTA = "message_delta"
 TOOL_REQUESTED = "tool_requested"

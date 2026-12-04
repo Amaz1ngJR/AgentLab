@@ -467,6 +467,9 @@ def test_orchestrator_replans_after_tool_failure():
     # 追加了一个补救任务且已完成
     retry = [t for t in snap if t["id"].startswith("t1-retry")]
     assert retry and retry[0]["status"] == COMPLETED
+    plan_event, = [event for event in log if event.kind == events.PLAN_UPDATED]
+    assert plan_event.payload["added"] == [retry[0]["id"]]
+    assert "新增补救步骤" in plan_event.text
 
 
 def test_orchestrator_blocks_on_denied_approval():

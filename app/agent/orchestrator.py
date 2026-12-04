@@ -30,6 +30,7 @@ from app.agent.cancel import Cancelled, CancelToken
 from app.agent.events import RunEvent
 from app.agent.executor import Executor, TaskOutcome
 from app.agent.planner import Planner
+from app.agent.progress import progress_line
 from app.agent.replanner import Replanner
 from app.agent.tasks import BLOCKED, COMPLETED, FAILED, Task, TaskStore
 from app.agent.execution_plan import ExecutionPlan
@@ -170,11 +171,19 @@ class Orchestrator:
         """Executor 的事件直接转发给外部 on_event。"""
         self._emit(ev)
 
-    def _emit_task_update(self, task_id: str, status: str, note: str = "") -> None:
+    def _emit_task_update(self, task_id: str, status: str, note: str = "", *, added: list[str] | None = None) -> None:
+        snapshot = self.store.snapshot()
+        payload = {"tasks": snapshot}
+        if added:
+            payload["added"] = added
         self._emit(RunEvent(
             kind=events.TASK_UPDATED, task_id=task_id, task_status=status,
-            text=note, payload={"tasks": self.store.snapshot()},
+            text=note, payload=payload,
         ))
+        if added:
+            titles = [progress_line(task["content"], 72) for task in snapshot if task["id"] in added]
+            self._emit(RunEvent(kind=events.PLAN_UPDATED, task_id=task_id, payload=payload,
+                                text=f"调整计划：新增补救步骤 {'；'.join(titles)}"))
 
     def _enable_auto_execute(self) -> None:
         """接收审批菜单中的“自动执行”，让当前 run 立即切换为持续模式。"""
@@ -453,7 +462,7 @@ class Orchestrator:
                             # stay blocked until the reviewed artifact is actually applied.
                             if result.status == "succeeded" or policy.failure_policy != "fail_fast":
                                 queue_delivery(task.id, sid, adopt_current=child.can_adopt_current())
-                        self._emit_task_update(task.id, patch.new_status, patch.note)
+                        self._emit_task_update(task.id, patch.new_status, patch.note, added=patch.added)
                         if result.output:
                             last_text = result.output
                         if result.status != "succeeded" and not retrying and policy.failure_policy == "fail_fast":
@@ -600,7 +609,7 @@ class Orchestrator:
                 self.last_run_tool_calls += outcome.tool_calls_made
 
                 patch = self._replanner.apply(task, outcome)
-                self._emit_task_update(task.id, patch.new_status, patch.note)
+                self._emit_task_update(task.id, patch.new_status, patch.note, added=patch.added)
                 if outcome.text:
                     last_text = outcome.text
 

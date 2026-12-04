@@ -724,6 +724,7 @@ class RuntimeService:
         audited_usage: dict[str, int] = {}
         usage_lock = threading.Lock()
         accumulated_seconds = 0.0
+        execution_evidence = []
 
         def record_request(kind, payload):
             if kind == "model.request.finished":
@@ -744,9 +745,17 @@ class RuntimeService:
                 with observe_model_requests(record_request):
                     return session.chat(text, **kwargs)
             finally:
+                evidence = getattr(session, "last_turn_execution", None)
+                if evidence is not None and (facts := evidence.facts()):
+                    execution_evidence.append(facts)
                 for key, value in (getattr(session, "last_turn_usage", {}) or {}).items():
                     accumulated_usage[key] = accumulated_usage.get(key, 0) + value
                 accumulated_seconds += getattr(session, "last_turn_seconds", 0.0)
+
+        def terminal_payload(**payload):
+            if execution_evidence:
+                payload["execution_evidence"] = execution_evidence
+            return payload
 
         def save_finished_turn(status: TurnStatus, failure_code=None):
             # Runtime counters already include successful requests. Audit totals
@@ -799,16 +808,17 @@ class RuntimeService:
             cancelled = not suspended and (token.cancelled or run_status == "cancelled")
             status = (
                 "cancelled" if cancelled else "suspended" if suspended else
-                "blocked" if run_status == "blocked" else "completed"
+                "blocked" if run_status == "blocked" else
+                "failed" if run_status == "failed" else "completed"
             )
-            save_finished_turn(status)
-            payload = {"result": result}
+            save_finished_turn(status, "task_failed" if status == "failed" else None)
+            payload = terminal_payload(result=result)
             if suspended:
                 payload.update(reason=run_status, resumable=True)
             elif cancelled:
                 payload["reason"] = token.reason or "unspecified"
-            elif status == "blocked":
-                payload["reason"] = getattr(session, "last_run_error", "") or "blocked"
+            elif status in {"blocked", "failed"}:
+                payload["reason"] = getattr(session, "last_run_error", "") or status
             self.publish(
                 f"run_{status}",
                 session_id=target_id,
@@ -825,7 +835,7 @@ class RuntimeService:
             was_cancelled = token.cancelled or isinstance(exc, (Cancelled, KeyboardInterrupt))
             save_finished_turn("cancelled" if was_cancelled else "failed", failure.code)
             # BaseException 保证 KeyboardInterrupt 时也能发出收尾事件并释放 run 槽位。
-            payload = {"error": exc}
+            payload = terminal_payload(error=exc)
             if was_cancelled:
                 payload["reason"] = token.reason or (
                     "keyboard_interrupt" if isinstance(exc, KeyboardInterrupt) else "unspecified"

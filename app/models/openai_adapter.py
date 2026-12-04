@@ -279,12 +279,22 @@ class OpenAIAdapter:
             # Responses API 的字段是 reasoning={"effort": ...}，不是
             # Chat Completions 风格的顶级 reasoning_effort。
             params["reasoning"] = {"effort": self._cfg.reasoning_effort}
+        if "responses_lite" in self._cfg.capabilities:
+            params.setdefault("reasoning", {})["context"] = "all_turns"
         return params
+
+    def _responses_sdk_params(self, params: dict[str, Any]) -> dict[str, Any]:
+        if "responses_lite" not in self._cfg.capabilities:
+            return params
+        sdk_params = dict(params)
+        # Pass the provider extension through older SDK versions as well.
+        sdk_params["extra_body"] = {"reasoning": sdk_params.pop("reasoning")}
+        return sdk_params
 
     def chat(self, messages: list[dict], temperature: Optional[float] = None) -> str:
         """简单对话,不带工具。返回纯文本。"""
         params = self._base_params(messages, temperature, system=None)
-        resp = self._client.responses.create(**params)
+        resp = self._client.responses.create(**self._responses_sdk_params(params))
         # SDK 提供 output_text 便捷属性,自动拼接所有 text 段
         return getattr(resp, "output_text", "") or ""
 
@@ -311,12 +321,13 @@ class OpenAIAdapter:
         if prompt_cache_key:
             params["prompt_cache_key"] = prompt_cache_key
         if reasoning_effort_override is not None:
-            params["reasoning"] = {"effort": reasoning_effort_override}
+            params.setdefault("reasoning", {})["effort"] = reasoning_effort_override
         params["max_output_tokens"] = max_tokens
         if tools:
             # Responses API 的工具定义是扁平结构,直接 name / parameters,不嵌套 function
             params["tools"] = [_to_responses_tool(t) for t in tools]
         self._request_prefix.record(params, base_url=getattr(self._client, "base_url", self._cfg.base_url))
+        params = self._responses_sdk_params(params)
 
         # ── 流式累积状态 ────────────────────────────────────────────────────
         # 输入 token 只能在服务端 usage 到达时确定。Responses API 通常只在

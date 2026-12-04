@@ -16,6 +16,7 @@
 from __future__ import annotations
 
 import copy
+import re
 from dataclasses import dataclass, field
 
 # ── 任务状态 ────────────────────────────────────────────────────────────────
@@ -73,6 +74,29 @@ class TaskStore:
 
     def __init__(self) -> None:
         self._tasks: list[Task] = []
+        self._inherited_tasks: set[tuple[str, str, str]] = set()
+
+    def begin_turn(self, *, show_inherited: bool) -> None:
+        """Remember the prior plan so an independent turn only shows its own work."""
+        self._inherited_tasks = set() if show_inherited else {
+            (task.id, task.content, task.status) for task in self._tasks
+        }
+
+    def turn_tasks(self) -> list[Task]:
+        return [task for task in self.all()
+                if (task.id, task.content, task.status) not in self._inherited_tasks]
+
+    def reconcile_verified_deliveries(self, accepted: set[str]) -> None:
+        """Clear stale legacy blockers without marking their owning tasks complete."""
+        prefix = "委派尚未交付："
+        for task in self._tasks:
+            if (task.status != BLOCKED or task.execution.get("child_run_id") or task.recovered_by
+                    or not task.error.startswith(prefix)):
+                continue
+            entries = [re.fullmatch(r"([\w-]+): [\w-]+/[\w-]+", entry.strip())
+                       for entry in task.error.removeprefix(prefix).split(";")]
+            if all(entry is not None and entry[1] in accepted for entry in entries):
+                self.update_status(task.id, PENDING, error="", note="resume after verified delegation")
 
     # ── 轻量路径(todo_write / CLI)───────────────────────────────────────────
 

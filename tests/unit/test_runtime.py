@@ -162,7 +162,7 @@ def test_oauth_commit_message_uses_small_context_and_restores_normal_workflow():
         {"role": "user", "content": prompt}, {"role": "assistant", "content": "feat: 改善用量"},
     ]
     assert session.chat("请修改代码，并拟一条提交说明") == "done"
-    assert {tool["name"] for tool in model.calls[0]["tools"]} == {"shell", "write_file"}
+    assert {tool["name"] for tool in model.calls[0]["tools"]} == {"shell", "write_file", "report_progress"}
     assert model.calls[0]["system"] == commit_model.calls[0]["system"]
     assert "recent memories" in str(model.calls[0]["messages"])
     assert "full Git workflow" in str(model.calls[0]["messages"])
@@ -222,12 +222,14 @@ def test_chat_returns_text_when_no_tool_calls():
     assert session.cumulative_usage["output_tokens"] == 3
 
 
-def test_incomplete_task_list_prevents_false_completion():
+def test_new_direct_turn_does_not_report_inherited_blocked_tasks():
     from app.agent.tasks import Task
-    session = AgentSession(FakeRouter([_resp_text("本轮结束")]), _registry_with(_echo_tool()))
-    session.task_store.add(Task("unfinished", "编译验证"))
-    assert "任务清单尚未完成" in session.chat("你完成了？")
-    assert session.last_run_status == "blocked"
+    session = AgentSession(FakeRouter([_resp_text("本轮结束")]), _registry_with(_echo_tool()), mode="direct")
+    session.task_store.add(Task("unfinished", "编译验证", status="blocked", error="旧任务等待验收"))
+    assert session.chat("说明当前配置") == "本轮结束"
+    assert session.last_run_status == "completed"
+    assert not session.task_store.turn_tasks()
+    assert session.task_store.get("unfinished").status == "blocked"
 
 
 def test_unknown_integration_is_explicitly_undelivered():
@@ -528,21 +530,22 @@ def test_direct_mode_reports_persistently_empty_response():
 def test_direct_action_request_requires_structured_tool_call():
     router = FakeRouter([
         _resp_text('[历史工具调用 edit_file] {"path": "example.py"}'),
-        _resp_tool("c1", "echo", {"msg": "changed"}),
+        _resp_tool("c1", "read_file", {"path": "example.py"}),
         _resp_text("已完成修复"),
     ])
     seen = []
     session = AgentSession(
         llm=router,
-        tools=_registry_with(_echo_tool()),
+        tools=_registry_with(Tool("read_file", "Read", {}, lambda _: "source")),
         orchestrate=True,
         mode="auto",
         on_event=seen.append,
     )
 
-    assert session.chat("继续帮我修复代码") == "已完成修复"
+    assert session.chat("继续帮我修复代码") == "已完成修复\n\n[本轮没有已确认的文件写入或子任务集成记录]"
+    assert not session.last_turn_execution.facts()
     assert "结构化工具接口" in router.calls[1][-1]["content"]
-    assert any(event.kind == "tool_call" and event.tool_name == "echo" for event in seen)
+    assert any(event.kind == "tool_call" and event.tool_name == "read_file" for event in seen)
     assert not any("历史工具调用" in event.text for event in seen)
 
 
@@ -903,7 +906,8 @@ def test_terminal_request_does_not_retry_after_approval_denial():
     assert len(router.calls) == 2
 
 
-def test_continue_polls_only_the_original_terminal_session():
+@pytest.mark.parametrize(("prompt", "resume"), [("继续", False), ("current", True)])
+def test_continue_polls_only_the_original_terminal_session(prompt, resume):
     router = FakeRouter([
         _resp_tool("start", "exec_command", {"command": "pytest"}),
         _resp_text("已完成"),
@@ -921,11 +925,39 @@ def test_continue_polls_only_the_original_terminal_session():
 
     assert "进程尚未退出" in session.chat("请运行测试")
     assert session.last_run_status == "blocked"
-    assert session.chat("继续") == "本次测试已结束"
+    assert session.chat(prompt, resume=resume) == "本次测试已结束"
     assert session.last_run_status == "completed"
 
 
-def test_untracked_running_process_is_reported_instead_of_silently_dropped():
+@pytest.mark.parametrize("prompt", ["继续", "current"])
+def test_resume_with_both_a_task_and_a_pending_process(prompt):
+    from app.agent.tasks import Task
+
+    responses = [_resp_tool("poll", "write_stdin", {"session_id": "current"})]
+    if prompt == "继续":
+        responses.append(_resp_tool("verify", "echo", {"msg": "检查结果并补回归"}))
+    responses.append(_resp_text("已处理"))
+    router = FakeRouter(responses)
+    poll = Tool("write_stdin", "Poll", {}, lambda _: '{"status":"exited","exit_code":0}')
+    session = AgentSession(router, _registry_with(poll, _echo_tool()), mode="auto", orchestrate=True)
+    session.task_store.add(Task(id="remaining", content="检查结果并补回归"))
+    session._pending_terminal_sessions["current"] = "write_stdin"
+
+    assert session.chat(prompt, resume=prompt == "current") == "已处理"
+    assert session.last_run_status == "completed"
+    assert not session.pending_terminal_sessions
+    if prompt == "继续":
+        assert session.execution_mode.value == "task"
+        assert session.task_store.get("remaining").status == "completed"
+        assert "拿到退出结果后继续完成任务" in str(router.calls[0])
+        assert len(router.calls) == 3
+    else:
+        assert session.execution_mode.value == "direct"
+        assert session.task_store.get("remaining").status == "pending"
+        assert len(router.calls) == 2
+
+
+def test_running_process_can_be_polled_by_id_after_an_unrelated_turn():
     router = FakeRouter([
         _resp_tool("start", "exec_command", {"command": "pytest"}),
         _resp_text("仍在运行"),
@@ -936,20 +968,72 @@ def test_untracked_running_process_is_reported_instead_of_silently_dropped():
     ])
     registry = _registry_with(
         Tool("exec_command", "Start", {}, lambda _: '{"status":"running","session_id":"current"}'),
-        Tool("write_stdin", "Poll", {}, lambda _: '{"status":"exited","exit_code":0}'),
+        Tool("write_stdin", "Poll", {}, lambda _: '{"status":"exited","exit_code":2}'),
     )
     session = AgentSession(router, registry, orchestrate=False)
 
     assert "进程尚未退出" in session.chat("请运行测试")
-    # A different question drops the tracking, but says so instead of hiding it.
+    # An unrelated question can finish without waiting for the process.
     answer = session.chat("索引何时写入？")
     assert "索引在运行后写入" in answer
-    assert "本轮不再跟踪：current" in answer
+    assert "本轮未等待的进程仍可续接：current" in answer
     assert session.last_run_status == "completed"
-    # Tracking really was dropped: a later "继续" cannot re-adopt the session,
-    # so the model polls it as ordinary work.
-    assert session.chat("继续") == "进程已结束"
+    # An explicit tool call takes ownership even without a magic continuation phrase.
+    assert session.chat("查询 current 的退出状态") == "进程已结束\n\n[命令退出码为 2]"
+    assert session.last_turn_execution.facts() == {"command_exit_codes": [2]}
     assert not session._pending_terminal_sessions
+
+
+@pytest.mark.parametrize("start_tool", ["exec_command", "terminal_open"])
+@pytest.mark.parametrize("close_prompt", ["关闭 current", "继续"])
+def test_closed_process_is_no_longer_resumable(start_tool, close_prompt):
+    from app.agent.terminal_execution import record_session_state
+
+    def start(_):
+        if start_tool == "exec_command":
+            return '{"status":"running","session_id":"current"}'
+        record_session_state("current", True, wait_for_exit=True)
+        return "进程仍在运行"
+
+    def close(_):
+        record_session_state("current", False, -15, executed=False)
+        return "已关闭 session current"
+
+    router = FakeRouter([
+        _resp_tool("start", start_tool, {"command": "pytest"}),
+        _resp_text("仍在运行"),
+        _resp_text("仍在运行"),
+        _resp_tool("close", "terminal_close", {"session_id": "current"}),
+        _resp_text("已关闭。"),
+        _resp_text("已关闭。"),
+    ])
+    registry = _registry_with(Tool(start_tool, "Start", {}, start), Tool("terminal_close", "Close", {}, close))
+    session = AgentSession(router, registry, orchestrate=False)
+
+    assert "进程尚未退出" in session.chat("请运行测试")
+    assert "current" in session.pending_terminal_sessions
+    answer = session.chat(close_prompt)
+    assert answer.startswith("已关闭。")
+    assert "命令退出码为 -15" in answer
+    assert "仍可续接" not in answer
+    assert session.last_run_status == "completed"
+    assert session.pending_terminal_sessions == {}
+
+
+def test_progress_alone_cannot_satisfy_an_action_request():
+    router = FakeRouter([
+        _resp_tool("progress", "report_progress", {"next_step": "检查代码", "reason": "定位异常"}),
+        _resp_text("已修改。"),
+        _resp_text("已修改。"),
+    ])
+    events = []
+    session = AgentSession(router, _registry_with(_echo_tool()), on_event=events.append)
+
+    with pytest.raises(RuntimeError, match="未进行结构化工具调用"):
+        session.chat("请修复代码")
+
+    assert not any(event.kind in {"progress", "text"} for event in events)
+    assert router.calls[1][-1]["content"][0]["is_error"]
 
 
 def test_direct_action_request_fails_if_model_only_simulates_tools():
@@ -1075,13 +1159,15 @@ def test_orchestrated_chat_copies_run_stats_to_session():
 def test_auto_execute_keeps_single_step_action_in_direct_mode():
     """免审批策略不应增加一次 Planner 调用。"""
     router = FakeRouter([
-        _resp_tool("read", "echo", {"msg": "verified"}),
+        _resp_tool("write", "edit_file", {}),
         _resp_text("修复完成"),
     ])
-    session = AgentSession(llm=router, tools=_registry_with(_echo_tool()),
+    edit = Tool("edit_file", "Edit", {}, lambda _: "written")
+    session = AgentSession(llm=router, tools=_registry_with(edit),
                            orchestrate=True, mode="auto")
     session.enable_auto_execute()
     assert session.chat("请修复代码") == "修复完成"
+    assert session.last_turn_execution.facts() == {"file_write_tools": ["edit_file"]}
     assert session.execution_mode.value == "direct"
     assert len(router.calls) == 2
     assert session.last_run_status == "completed"

@@ -58,7 +58,7 @@ models:
     model: gpt-6.2-astra
     base_url_env: CRS_OAI_URL
     api_key_env: CRS_OAI_KEY
-    capabilities: [chat, tools, vision]
+    capabilities: [chat, tools, vision, responses_lite]
     params:
       temperature: 0.2
       context_size: 1000000

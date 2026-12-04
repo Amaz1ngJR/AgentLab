@@ -10,6 +10,7 @@ from app.util.redact import redact_value
 
 _TURN_KIND = {
     "text": ("agent.message", "completed"),
+    "progress": ("agent.progress", "completed"),
     "tool_call": ("tool.call", "started"),
     "tool_result": ("tool.result", "completed"),
     "tool_denied": ("tool.result", "failed"),
@@ -19,6 +20,7 @@ _TURN_KIND = {
 _RUN_KIND = {
     "mode_selected": ("turn.mode", "completed"),
     "plan_created": ("plan", "completed"),
+    "plan_updated": ("plan.update", "completed"),
     "task_started": ("task.execution", "started"),
     "message_delta": ("agent.message", "started"),
     "tool_requested": ("tool.call", "started"),

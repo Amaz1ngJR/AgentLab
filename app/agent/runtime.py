@@ -1,6 +1,7 @@
 """Agent Runtime —— 驱动"模型 → 工具 → 模型"的多轮对话循环。"""
 from __future__ import annotations
 
+import hashlib
 import math
 import re
 import time
@@ -13,7 +14,9 @@ from app.agent.tool_batch import ToolCallBatch
 from app.agent.approval import ApprovalPolicy, ApprovalResult, AutoApprove, request_tool_approval
 from app.agent.cancel import CancelToken, Cancelled, apply_steering
 from app.agent.events import RunEvent
+from app.agent.execution_plan import READ_ONLY_TOOLS
 from app.agent.mode_router import ExecutionMode, ModeRouter, SessionState
+from app.agent.progress import PROGRESS_TOOL, describe_plan_change, progress_text
 from app.agent.tasks import TaskStore
 from app.agent.terminal_execution import COMMAND_TOOLS, EXECUTING_TOOLS, TerminalExecution
 from app.util.subscribers import SubscriberList
@@ -55,8 +58,10 @@ DEFAULT_SYSTEM_PROMPT = """你是 AgentLab,一个本地编码助手。
 【常规约定】
 - 用户用中文对话时,回复也用中文。
 - 写代码时简洁优先,不要过度解释。
+- 区分已写入、已集成与已验证。用户指定了验证命令时，只有该命令的真实结果才是验证证据；其他命令成功或只读检查不能替代。未运行指定验证时如实说明。
 - 复杂任务可用 todo_write 跟踪进度。把更新与下一批实际工具操作放在同一次响应中；
   只有任务状态实质变化时才更新，简单任务无需调用。
+- 有 report_progress 时，多步任务在首批操作前说明调查方向；根据新证据决定下一步时说明为什么。与下一批实际工具一起调用，不要把进度当成完成答复。
 - 如果工具返回"User denied execution",说明用户拒绝了这次操作,不要立即重试,
   而是向用户简短说明,询问替代方案或直接停下。
 
@@ -96,7 +101,7 @@ ProgressFn = Callable[[str], ContextManager[Any]]
 MAX_FORCED_TOOL_RETRIES = 1
 
 _CONTINUATION = re.compile(r"(?:请\s*)?(?:继续(?:执行|操作|复现)?|接着做|continue)[。！.!]?\s*", re.I)
-_QUESTION_OPENERS = ("如何", "怎么", "为什么", "how ", "why ")
+_QUESTION_OPENERS = ("如何", "怎么", "为什么", "how ", "why ", "check if ", "check whether ")
 
 
 def _requires_terminal_execution(text: str) -> bool:
@@ -243,7 +248,7 @@ def _looks_like_pseudo_tool_call(text: str, *, action_request: bool) -> bool:
 class TurnEvent:
     """单步事件，通过 on_event 回调传给 CLI。
 
-    kind: "text" | "tool_call" | "tool_result" | "tool_denied"
+    kind: "text" | "progress" | "tool_call" | "tool_result" | "tool_denied"
     """
     kind: str
     text: str = ""
@@ -635,6 +640,11 @@ class AgentSession:
         """返回最近一次选定模式。"""
         return self._last_mode
 
+    @property
+    def pending_terminal_sessions(self) -> dict[str, str]:
+        """当前会话可续接的进程 ID 与对应轮询工具。"""
+        return dict(self._pending_terminal_sessions)
+
     @codex_turn
     def chat(
         self,
@@ -650,19 +660,42 @@ class AgentSession:
         否则走 Direct 多轮工具循环。两条路径均支持取消与稳定点 steering。
         resume=True 时继续上一轮未完成的任务(失败任务重置为 pending),仅编排路径生效。
         """
-        continuing_process = bool(self._pending_terminal_sessions and _CONTINUATION.fullmatch(user_input.strip()))
-        terminal_execution = TerminalExecution(running=dict(self._pending_terminal_sessions) if continuing_process else {})
-        if not continuing_process:
-            # The processes are still alive but this turn is about something
-            # else. Report them once instead of dropping the tracking silently;
-            # a later "继续" can only re-adopt what is still tracked.
-            terminal_execution.untracked = dict(self._pending_terminal_sessions)
-        self._pending_terminal_sessions.clear()
+        from app.config.loader import workspace_root
+
+        pending = self.pending_terminal_sessions
+        if self.child_records:
+            workspace = str(workspace_root().resolve())
+            self.task_store.reconcile_verified_deliveries({
+                record["child_run_id"] for record in self.child_records
+                if record.get("parent_workspace") == workspace
+                and record.get("spec", {}).get("read_only") is False
+                and (record.get("delivery_status") == "parent_verified"
+                     or (record.get("delivery_status") == "integrated"
+                         and record.get("execution_status", record.get("status")) == "succeeded"))
+            })
+        target = user_input.strip()
+        explicit_process = resume and target in pending
+        unfinished_tasks = self.task_store.has_open() or bool(self.task_store.summary().get("failed"))
+        continuation = bool(_CONTINUATION.fullmatch(target))
+        resume_task = unfinished_tasks and not explicit_process and (resume or continuation)
+        resume = resume or resume_task
+        running = {}
+        if explicit_process:
+            running[target] = pending.pop(target)
+        elif not unfinished_tasks and (resume or continuation):
+            running, pending = pending, {}
+        continuing_process = bool(running)
+        terminal_execution = TerminalExecution(running=running, untracked=pending)
+        self.last_turn_execution = terminal_execution
         self.last_actual_model = None
         self.last_turn_usage = {"input_tokens": 0, "output_tokens": 0}
         self.last_turn_seconds = 0.0
         self.last_run_error = ""
         mode = self._select_mode(user_input, images, resume)
+        if continuing_process:
+            mode = ExecutionMode.DIRECT
+        elif resume_task and self._configured_mode is ExecutionMode.AUTO and mode is ExecutionMode.DIRECT:
+            mode = ExecutionMode.TASK
         read_only_followup = (not continuing_process and not resume and mode is not ExecutionMode.LOOP
                               and _is_read_only_followup(user_input)
                               and (mode is ExecutionMode.DIRECT or self.messages or self.child_records
@@ -686,9 +719,16 @@ class AgentSession:
             and any(tool.name in EXECUTING_TOOLS for tool in self.tools.all())
             and (continuing_process or self._turn_expectation.run_command)
         )
-        inherited_tasks = {(task.id, task.content, task.status) for task in self.task_store.all()
-                           if task.status != "completed"} if read_only_followup else set()
+        self.task_store.begin_turn(show_inherited=(mode is not ExecutionMode.DIRECT or resume_task)
+                                   and not explicit_process)
         self._prepare_skill_context(user_input)
+        if resume_task and pending:
+            polls = "、".join(f"{sid}（{tool}）" for sid, tool in sorted(pending.items()))
+            self._turn_guidance += (
+                f"\n【运行时提示】继续完成现有任务清单。会话中待退出的进程：{polls}。"
+                "仅在历史记录表明进程与当前任务有关时按 ID 轮询，不要重复启动同一命令；"
+                "拿到退出结果后继续完成任务的剩余步骤。"
+            )
         if not self._commit_message_only and hasattr(self, "memory_context"):
             previous_memory = next((item["content"] for item in reversed(self.messages)
                                     if item.get("_agentlab_memory_context")), None)
@@ -707,7 +747,6 @@ class AgentSession:
         ))
         from app.agent.agent_manager import AgentManager, DelegationRegistry
         from app.agent.delegation_policy import delegation_allowed
-        from app.config.loader import workspace_root
         cancel = cancel or CancelToken()
         retiring = []
         for previous in self._retiring_managers:
@@ -828,8 +867,7 @@ class AgentSession:
                     self.task_store.get(task.id).execution["result"] = manager.snapshot(sid)
                     self.task_store.update_status(task.id, "completed", error="",
                                                   evidence="父任务已批准并验证当前共享工作区")
-            open_tasks = [task.content for task in self.task_store.all() if task.status != "completed"
-                          and (task.id, task.content, task.status) not in inherited_tasks]
+            open_tasks = [task.content for task in self.task_store.turn_tasks() if task.status != "completed"]
             if open_tasks and self.last_run_status == "completed":
                 self.last_run_status = "blocked"
                 self.last_run_error = "任务清单尚未完成：" + "; ".join(open_tasks)
@@ -851,12 +889,7 @@ class AgentSession:
                     self.last_turn_usage[key] = self.last_turn_usage.get(key, 0) + value
                     self.cumulative_usage[key] = self.cumulative_usage.get(key, 0) + value
             finally:
-                if cancel.cancelled:
-                    # The turn was interrupted before it could report on the
-                    # processes it no longer tracks; keep them for the next turn.
-                    self._pending_terminal_sessions.update(terminal_execution.untracked)
-                else:
-                    self._pending_terminal_sessions.update(terminal_execution.running)
+                self._pending_terminal_sessions = terminal_execution.untracked | terminal_execution.running
                 self.tools = source
                 if self._orch is not None:
                     self._orch._tools = source
@@ -972,6 +1005,10 @@ class AgentSession:
             )
             has_tool_call = False
             successful_tools: set[str] = set()
+            reported_progress: set[str] = set()
+            observed_reads: set[tuple[str, bytes]] = set()
+            exploration_batches = 0
+            plan_written_this_turn = False
             denied_tools: set[str] = set()
             corrected_no_tool = False
             force_terminal_next = False
@@ -1025,6 +1062,9 @@ class AgentSession:
                     manager.deliver(messages)
                     manager.charge_parent_round()
                 tools = self._tools_for_task(tool_context, mode="direct")
+                progress_available = bool(tools) and not self._commit_message_only
+                if progress_available:
+                    tools = [*tools, PROGRESS_TOOL.to_schema()]
                 require_tool = False
                 if force_terminal_next:
                     force_terminal_next = False
@@ -1252,6 +1292,11 @@ class AgentSession:
                             continue
                         raise RuntimeError("模型只在正文中模拟工具调用；本轮未执行任何操作")
                     notice = terminal_execution.completion_notice()
+                    if (self._turn_expectation.use_tools and not self._commit_message_only
+                            and successful_tools and successful_tools <= (READ_ONLY_TOOLS | EXECUTING_TOOLS)
+                            and not terminal_execution.file_write_tools and not terminal_execution.integrated_agents):
+                        missing_change = "本轮没有已确认的文件写入或子任务集成记录"
+                        notice = f"{notice}；{missing_change}" if notice else missing_change
                     if notice:
                         response_text = f"{response_text}\n\n[{notice}]" if response_text else f"[{notice}]"
                     if not text_streamed:
@@ -1264,15 +1309,17 @@ class AgentSession:
                     return response_text
 
                 messages.extend(resp.provider_payload)
-                if response_text and not text_streamed:
+                action_calls = [call for call in resp.tool_calls if call.name != PROGRESS_TOOL.name]
+                if action_calls and response_text and not text_streamed:
                     self._emit_turn_event(TurnEvent(kind="text", text=response_text))
-                has_tool_call = True
+                has_tool_call = has_tool_call or bool(action_calls)
                 empty_rounds = 0
                 tool_results: list[ToolResult] = []
                 resulted_ids: set[str] = set()
                 verified_this_batch = False
+                found_new_evidence = False
                 batch = ToolCallBatch(
-                    self.tools, resp.tool_calls, cancel=cancel, denied=denied_tools,
+                    self.tools, action_calls, cancel=cancel, denied=denied_tools,
                     on_start=lambda call: self._emit_turn_event(TurnEvent(
                         kind="tool_call", tool_name=call.name, tool_input=call.arguments, tool_call_id=call.id,
                     )),
@@ -1309,7 +1356,26 @@ class AgentSession:
                         tool_results.clear()
 
                 try:
+                    # Announce the next step before any real tool in the batch starts,
+                    # regardless of the provider's tool-call ordering.
                     for call in resp.tool_calls:
+                        if call.name != PROGRESS_TOOL.name or cancel.cancelled or cancel.has_steering:
+                            continue
+                        error = PROGRESS_TOOL.validate_arguments(call.arguments)
+                        text = "" if error else progress_text(call.arguments)
+                        if not progress_available or require_tool:
+                            error = "当前工具集合不提供进度播报。"
+                        elif not text:
+                            error = error or "请提供非空的下一步与原因。"
+                        elif not action_calls:
+                            error = "请将进度与下一批实际工具调用放在一起。"
+                        if not error and text not in reported_progress and len(reported_progress) < 4:
+                            reported_progress.add(text)
+                            self._emit_turn_event(TurnEvent(kind="progress", text=text))
+                        tool_results.append(ToolResult(tool_call_id=call.id, output=error or "进度提示已处理。",
+                                                       is_error=bool(error)))
+                        resulted_ids.add(call.id)
+                    for call in action_calls:
                         if cancel is not None and cancel.has_steering:
                             _flush_legacy()
                             break
@@ -1411,8 +1477,21 @@ class AgentSession:
                         else:
                             t0 = time.monotonic()
                             terminal_exits_before = len(terminal_execution.exit_codes)
+                            plan_before = self.task_store.all() if call.name == "todo_write" else None
                             output, is_error = batch.execute(call, approved_action=approval_action, cancel=cancel)
+                            if not is_error and call.name in READ_ONLY_TOOLS and call.name != "read_tool_output":
+                                key = (call.name, hashlib.sha256(output.encode("utf-8", errors="surrogatepass")).digest())
+                                if key not in observed_reads:
+                                    observed_reads.add(key)
+                                    found_new_evidence = True
                             output = batch.limit_output(call, output, is_error)
+                            if not is_error and plan_before is not None:
+                                plan_written_this_turn = True
+                                text = describe_plan_change(plan_before, self.task_store.all(),
+                                                            call.arguments.get("reason") or "")
+                                if text:
+                                    self._emit_run_event(RunEvent(kind=events.PLAN_UPDATED, text=text,
+                                                                  payload={"tasks": self.task_store.snapshot()}))
                             # Only bind result envelopes actually retained in history.
                             if call.name == "wait_agent":
                                 binder = delegated_manager(self.tools)
@@ -1420,7 +1499,7 @@ class AgentSession:
                                     binder.bind_wait_tool_result(call.id, output, is_error)
                             if not is_error and call.name not in {"todo_write", "load_skill", "request_user_input"}:
                                 successful_tools.add(call.name)
-                            if not is_error and call.name in {"apply_patch", "edit_file", "write_file", "integrate_agent"}:
+                            if terminal_execution.file_write_tools or terminal_execution.integrated_agents:
                                 workspace_changed = True
                             if (not is_error and workspace_changed and call.name == "shell"
                                     and len(terminal_execution.exit_codes) > terminal_exits_before
@@ -1461,6 +1540,22 @@ class AgentSession:
                     manager = delegated_manager(self.tools)
                     if manager is not None:
                         manager.acknowledge_tool_results(tool_results)
+                if found_new_evidence:
+                    exploration_batches += 1
+                    if (exploration_batches == 2 and not plan_written_this_turn
+                            and all(task.status == "completed" for task in self.task_store.all())
+                            and any(tool["name"] == "todo_write" for tool in tools)
+                            and not cancel.cancelled and not cancel.has_steering
+                            and (self._auto_execute_enabled or step_index + 1 < max_steps)):
+                        messages.append({
+                            "role": "user",
+                            "content": (
+                                "【运行时提示】已有两批新的调查结果。若证据表明还有多个独立步骤，"
+                                "用 todo_write 列出 2–4 个可验证的剩余步骤，并用 reason 说明为何需要拆分；"
+                                "可与下一批实际操作一起调用。若已能回答或只剩一步，直接继续，不要为了提示而建清单。"
+                            ),
+                            "_agentlab_turn_guidance": True,
+                        })
 
             self.last_run_status = "budget_exhausted"
             answer = (

@@ -40,6 +40,42 @@ def _cfg() -> LLMConfig:
     )
 
 
+@pytest.mark.parametrize("lite", [False, True])
+def test_responses_lite_reasoning_context_is_provider_opt_in(lite):
+    import json
+
+    import httpx
+    from openai import OpenAI
+
+    bodies = []
+
+    def handle(request):
+        body = json.loads(request.content)
+        bodies.append(body)
+        if body.get("stream"):
+            event = {"type": "response.completed", "response": {
+                "status": "completed", "output": [{"type": "message", "role": "assistant",
+                    "content": [{"type": "output_text", "text": "OK"}]}],
+                "usage": {"input_tokens": 1, "output_tokens": 1},
+            }}
+            return httpx.Response(200, headers={"content-type": "text/event-stream"},
+                                  text=f"data: {json.dumps(event)}\n\n")
+        return httpx.Response(200, json={"output": []})
+
+    cfg = _cfg()
+    cfg.reasoning_effort = "high"
+    cfg.capabilities = ["responses_lite"] if lite else []
+    client = OpenAI(api_key=cfg.api_key, http_client=httpx.Client(transport=httpx.MockTransport(handle)))
+    with client, patch("openai.OpenAI", return_value=client):
+        adapter = OpenAIAdapter(cfg)
+        adapter.chat([])
+        adapter.create_message([], reasoning_effort_override="medium", _use_raw_stream=True)
+    context = {"context": "all_turns"} if lite else {}
+    assert [body["reasoning"] for body in bodies] == [
+        {"effort": "high", **context}, {"effort": "medium", **context},
+    ]
+
+
 def _output_text_part(text: str) -> MagicMock:
     """构造 message item 内的一个 output_text content part。"""
     part = MagicMock()

@@ -17,7 +17,7 @@ from app.agent.delegation_context import CONTEXT_GUIDANCE, build_handoff
 from app.agent.subagents import SubagentResult, SubagentSpec
 from app.agent.subagent_runtime import SubagentRuntimeFactory, RestrictedToolRegistry, _fresh_approval
 from app.agent.child_approval import ChildApprovalPolicy, service_child_approvals
-from app.agent.terminal_execution import EXECUTING_TOOLS, POLL_TOOL, TerminalExecution, may_run_command
+from app.agent.terminal_execution import EXECUTING_TOOLS, FILE_WRITE_TOOLS, POLL_TOOL, TerminalExecution, may_run_command
 from app.models.request_audit import copy_request_observer
 from app.workspace.worktree import WorktreeManager
 from app.tools.registry import Tool, ToolRegistry, ToolExecutionError
@@ -65,7 +65,8 @@ class ChildRun:
     def can_adopt_current(self) -> bool:
         result = self.result
         return (self.done.is_set() and not self.spec.read_only and self.spec.workspace_mode == "shared"
-                and bool(self.spec.file_scope) and result is not None and result.status != "succeeded"
+                and bool(self.spec.file_scope) and result is not None
+                and (result.status != "succeeded" or result.delivery_status == "no_changes")
                 and result.delivery_status in {"applied_unverified", "no_changes"}
                 and result.metrics.get("shared_artifact") is not None)
 
@@ -82,7 +83,7 @@ class ChildRun:
                      or (result.status == "succeeded" and result.delivery_status == "integrated")))
 
     def left_nothing_to_deliver(self) -> bool:
-        """A stopped, failed writer with no changes and no continuation still owning its work."""
+        """A stopped, unsuccessful writer with neither changes nor a continuation."""
         result = self.result
         return (self.done.is_set() and self.finished is not None and not self.spec.read_only
                 and bool(self.spec.file_scope) and not self.continuation_id
@@ -92,7 +93,8 @@ class ChildRun:
     def can_be_replaced_by(self, replacement) -> bool:
         """Invariant: settling a writer must never drop a delivery (结清不得丢失写入者的交付).
 
-        So the original must have nothing to deliver, and the replacement must be
+        The original must have stopped unsuccessfully without changes. A successful
+        writer with no changes still needs parent verification. The replacement must be
         an accepted delivery that started after the original stopped and covers
         the original's whole scope. A wider replacement scope is safe; a narrower
         one would leave part of the original scope unaccounted for.
@@ -386,7 +388,7 @@ class AgentManager:
                         result.changed_files = sorted(path for path in shared_before.keys() | after.keys()
                                                       if shared_before.get(path) != after.get(path))
                         result.metrics["shared_artifact"] = after
-                        if not result.changed_files and result.status != "succeeded":
+                        if not result.changed_files:
                             result.delivery_status = "no_changes"
                     except Exception as exc:
                         result.status = "failed"
@@ -548,6 +550,12 @@ class AgentManager:
                 actual_model=record.get("actual_model"),
                 metrics=record.get("metrics", {}),
             )
+            if (not spec.read_only and spec.workspace_mode == "shared" and child.finished is not None
+                    and child.result.status == "succeeded"
+                    and child.result.delivery_status == "applied_unverified"
+                    and record.get("changed_files") == []
+                    and child.result.metrics.get("shared_artifact") is not None):
+                child.result.delivery_status = "no_changes"
             child.done.set()
             self.children[sid] = child
             self._restored.add(sid)
@@ -784,7 +792,7 @@ class AgentManager:
             if replaced_by is not None:
                 if (child.superseded_by not in {None, replaced_by}
                         or not child.can_be_replaced_by(self._get(replaced_by))):
-                    raise ToolExecutionError("替代交付必须来自同一父运行中随后启动、范围覆盖原任务、已验收且未被再次替代的写入子任务；原任务须已停止且无改动")
+                    raise ToolExecutionError("替代交付必须来自同一父运行中随后启动、范围覆盖原任务、已验收且未被再次替代的写入子任务；原任务须已停止、执行未成功且无改动")
                 child.superseded_by = replaced_by
             child.closed = True
             llm = self._clear_checkpoint(child)
@@ -1169,6 +1177,9 @@ class DelegationRegistry(ToolRegistry):
                 self.delivery_errors[sid] = result
             elif name == "integrate_agent":
                 self.delivery_errors.pop(sid, None)
+                if (self.terminal_execution is not None and sid
+                        and not json.loads(result).get("already_integrated")):
+                    self.terminal_execution.integrated_agents.add(sid)
             elif name == "close_agent" and not error and args.get("replaced_by"):
                 self.delivery_errors.pop(sid, None)
             return result, error
@@ -1199,9 +1210,12 @@ class DelegationRegistry(ToolRegistry):
                         return "path reserved by a write subagent", True
         evidence = self.terminal_execution
         if evidence is None or name not in EXECUTING_TOOLS:
-            return self.source.execute(name, args, **kwargs)
-        # A poll counts only for a session this turn started; closing or merely
-        # reading a PTY session is not an execution attempt.
+            outcome = self.source.execute(name, args, **kwargs)
+            if evidence is not None and name in FILE_WRITE_TOOLS and not outcome[1]:
+                evidence.file_write_tools.add(name)
+            return outcome
+        evidence.adopt_process(name, args)
+        # A poll counts only for a session owned by this conversation.
         if evidence.tracks_poll(args) if name == POLL_TOOL else may_run_command(name, args):
             evidence.attempted = True
         with evidence.observe():
