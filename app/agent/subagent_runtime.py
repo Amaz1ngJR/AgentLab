@@ -12,7 +12,7 @@ from typing import Any, Callable
 
 from app.agent.approval import ApprovalPolicy, AutoApprove, DenyAll, InteractivePolicy
 from app.agent.cancel import CancelToken, Cancelled
-from app.agent.events import RunEvent
+from app.agent.events import RunEvent, SUBAGENT_PROGRESS
 from app.agent.delegation_context import CHILD_GUIDANCE, CONTEXT_LIMIT, bounded_brief
 from app.agent.execution_plan import READ_ONLY_TOOLS, ROLE_TOOLS
 from app.agent.subagents import Delegate, SubagentResult, SubagentSpec
@@ -156,7 +156,7 @@ class RestrictedToolRegistry(ToolRegistry):
 class _BoundedModel:
     """预算包括子 Planner；自动审批不能改变总模型往返上限。"""
 
-    def __init__(self, source, rounds: int, *, retry_until_cancelled: bool = False):
+    def __init__(self, source, rounds: int, *, retry_until_cancelled: bool = False, on_progress=None):
         self.source = source
         self.limit = rounds
         self.rounds = 0
@@ -164,6 +164,7 @@ class _BoundedModel:
         self.actual_model = None
         self.retry_until_cancelled = retry_until_cancelled
         self.request_metrics: list[dict] = []
+        self.on_progress = on_progress
 
     @property
     def provider(self):
@@ -188,6 +189,22 @@ class _BoundedModel:
             kwargs["retry_until_cancelled"] = True
         started = time.monotonic()
         first_delta = None
+        if self.on_progress is not None:
+            callback = kwargs.get("on_progress")
+            last_update = started
+
+            def observe_progress(metrics):
+                nonlocal last_update
+                if callback is not None:
+                    callback(metrics)
+                output = metrics.get("output_tokens")
+                now = time.monotonic()
+                if isinstance(output, int) and now - last_update >= 0.25:
+                    last_update = now
+                    self.on_progress(self.usage["output_tokens"] + output)
+
+            kwargs["on_progress"] = observe_progress
+            self.on_progress(self.usage["output_tokens"])
         for name in ("on_text_delta", "on_thinking_delta"):
             callback = kwargs.get(name)
             def observe(delta, _callback=callback):
@@ -202,6 +219,8 @@ class _BoundedModel:
         for key, value in usage.items():
             if isinstance(value, int):
                 self.usage[key] = self.usage.get(key, 0) + value
+        if self.on_progress is not None:
+            self.on_progress(self.usage["output_tokens"])
         self.request_metrics.append({"elapsed_seconds": time.monotonic() - started,
                                      "first_generation_delta_seconds": first_delta,
                                      "usage": dict(usage)})
@@ -281,8 +300,6 @@ class SubagentRuntimeFactory:
             self.tools, allowed, max_calls=min(spec.max_tool_calls, self.max_tool_calls),
             workspace=workspace, file_scope=spec.file_scope,
         )
-        model = _BoundedModel(self.llm, min(spec.max_steps, self.max_steps),
-                              retry_until_cancelled=self.retry_until_cancelled)
         started = time.monotonic()
 
         def forward(event):
@@ -291,6 +308,13 @@ class SubagentRuntimeFactory:
             if self.on_event is not None:
                 self.on_event(replace(event, payload={**event.payload,
                     "subagent_id": spec.subagent_id, "child_event": True}))
+
+        def model_progress(output_tokens):
+            forward(RunEvent(SUBAGENT_PROGRESS, payload={"output_tokens": output_tokens}))
+
+        model = _BoundedModel(self.llm, min(spec.max_steps, self.max_steps),
+                              retry_until_cancelled=self.retry_until_cancelled,
+                              on_progress=model_progress if self.on_event is not None else None)
 
         context = None
         if self.retry_until_cancelled or self.initial_messages is not None:

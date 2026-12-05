@@ -293,7 +293,7 @@ python -m app --profile local_qwen3_14b     # 临时切换 profile,不改 .env
 | `/attachments clear-session` | 经审批清理当前 Session 的全部历史图片和磁盘附件，保留文本对话 |
 | `/version` | 显示当前运行的 AgentLab 版本 |
 | `/reset` | 清空当前会话的消息和任务 |
-| `/resume [目标]` | 继续上一轮未完成的任务（失败任务重置为 pending） |
+| `/resume [目标或进程 ID]` | 继续上一轮未完成的任务（失败任务重置为 pending），或指定本会话中待退出的进程继续轮询；进程续接不跨 AgentLab 重启 |
 | `/model` | 列出所有配置的模型（同 `/model list`） |
 | `/model list` | 列出所有配置的模型，标记当前使用的模型 |
 | `/model current` | 显示当前模型的详细配置和使用统计 |

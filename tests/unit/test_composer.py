@@ -61,10 +61,13 @@ def test_terminal_status_replaces_active_phase_and_preserves_duration_usage(
         view.activity = "执行 read_file"
         view.usage_summary = "in 73.8k tokens · out 417 tokens"
         monkeypatch.setattr(composer.time, "monotonic", lambda: 117.3)
+        strftime = composer.time.strftime
+        fixed_time = (2026, 12, 2, 14, 32, 8, 2, 336, -1)
+        monkeypatch.setattr(composer.time, "strftime", lambda fmt: strftime(fmt, fixed_time))
         active = view.status_fragments()[0][1]
-        assert active.split(" ", 1)[1] == "Thinking… (17.3s · in 73.8k tokens · out 417 tokens · 执行 read_file)"
+        assert active.split(" ", 1)[1] == "Thinking… (17.3s · 执行 read_file)\n  in 73.8k tokens · out 417 tokens"
         view.finish_turn(cancelled=cancelled, failed=failed)
-        assert view.status == f"{title} (17.3s · in 73.8k tokens · out 417 tokens · {phase})"
+        assert view.status == f"{title} (2026-12-02 14:32:08 · 17.3s)\n  {phase} · in 73.8k tokens · out 417 tokens"
         assert "thinking" not in view.status.lower()
         assert view.started is None and not view.running and not view.activity
 
@@ -223,7 +226,7 @@ def test_elapsed_units_match_while_running_and_after_completion(monkeypatch, sec
         monkeypatch.setattr(composer.time, "monotonic", lambda: 100 + seconds)
         assert f"({expected} ·" in view.status_fragments()[0][1]
         view.finish_turn()
-        assert f"({expected} ·" in view.status
+        assert f" · {expected})" in view.status
 
 
 def test_thinking_icon_advances_with_clock_and_stops_on_completion(monkeypatch):
@@ -244,6 +247,88 @@ def test_thinking_icon_advances_with_clock_and_stops_on_completion(monkeypatch):
         clock[0] += 1
         assert view.status_fragments() == finished
         assert finished[0][1].startswith("✻ Done")
+
+
+@pytest.mark.parametrize("auto_enabled, state", [(True, "开启"), (False, "关闭")])
+def test_narrow_composer_keeps_activity_and_shortcuts_visible(auto_enabled, state):
+    from prompt_toolkit.data_structures import Size
+
+    class NarrowOutput(DummyOutput):
+        def get_size(self):
+            return Size(rows=24, columns=32)
+
+    with create_pipe_input() as pipe:
+        prompt = PromptSession(input=pipe, output=NarrowOutput())
+        view = configure_composer(prompt)
+        view.mode = lambda: auto_enabled
+        view.running = True
+        view.activity = "正在执行测试"
+        view.update_subagent({"subagent_id": "parent-abcdef", "task_preview": "检查缓存"})
+        view.set_total_usage({"input_tokens": 11900, "output_tokens": 611})
+        rows = []
+
+        def record(app):
+            if app.is_done:
+                return
+            screen = app.renderer.last_rendered_screen
+            rows.extend("".join(screen.data_buffer[y][x].char for x in range(32))
+                        for y in range(screen.height))
+            pipe.send_text("exit\r")
+
+        prompt.app.after_render += record
+        assert prompt.prompt(view.message("❯ "), bottom_toolbar=view.hints) == "exit"
+
+    assert any("正在执行测试" in row for row in rows)
+    assert any("Enter 补充 · Esc 停止" in row for row in rows)
+    assert any("Ctrl+O 查看最近输出" in row for row in rows)
+    assert any(f"Ctrl+A 自动执行{state}" in row for row in rows)
+    assert any("↳ 执行中 #abcdef  检查缓存" in row for row in rows)
+
+
+def test_subagent_lifecycle_updates_the_live_toolbar(monkeypatch):
+    from types import SimpleNamespace
+    from app import cli
+    from app.agent.events import RunEvent
+    from app.util import composer
+    from app.util.text import display_width
+
+    clock = [100.0]
+    monkeypatch.setattr(composer.time, "monotonic", lambda: clock[0])
+    with create_pipe_input() as pipe:
+        view = configure_composer(PromptSession(input=pipe, output=DummyOutput()))
+        redrawn = []
+        monkeypatch.setattr(cli, "_LIVE_INPUT", SimpleNamespace(
+            composer=view, invalidate=lambda: redrawn.append(True),
+        ))
+        view.running = True
+        cli._print_run_event(RunEvent("subagent_started", payload={
+            "subagent_id": "parent-abcdef", "role": "research", "task_preview": "检查缓存",
+            "execution_status": "running",
+        }))
+        toolbar = "".join(text for _, text in view.hints())
+        assert "主 Agent · 子任务 1" in toolbar
+        assert "↳ 执行中 #abcdef  检查缓存 · research" in toolbar
+        clock[0] += 12
+        child = {"subagent_id": "parent-abcdef", "child_event": True}
+        cli._print_run_event(RunEvent("subagent_progress", payload={**child, "output_tokens": 36580}))
+        cli._print_run_event(RunEvent("tool_requested", tool_name="read_file",
+                                    tool_input={"path": "cache.py"}, payload=child))
+        row = "".join(text for _, text in view.subagent_fragments(90, 5)).splitlines()[-1]
+        assert "执行 Read(cache.py)" in row
+        assert row.endswith("12.0s · ↓ 36.6k tokens")
+        assert display_width(row) == 90
+        assert not view.activity
+        cli._print_run_event(RunEvent("subagent_completed", payload={
+            "subagent_id": "parent-abcdef", "execution_status": "succeeded",
+            "usage": {"output_tokens": 37000},
+        }))
+        clock[0] += 10
+        toolbar = "".join(text for _, text in view.hints())
+        assert "✓ 已返回 #abcdef  检查缓存" in toolbar
+        assert toolbar.endswith("12.0s · ↓ 37.0k tokens")
+        assert len(redrawn) == 4
+        view.reset_subagents()
+        assert "子任务" not in "".join(text for _, text in view.hints())
 
 
 def test_compaction_clock_advances_between_events_and_across_chunks(monkeypatch):

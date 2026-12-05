@@ -92,7 +92,7 @@ def archive_output(text: str) -> str | None:
         return None
 
 
-def read_output(args: dict) -> str:
+def read_output_page(args: dict) -> dict:
     from app.tools.builtin.files import _read_page
     from app.tools.registry import ToolExecutionError
 
@@ -110,14 +110,20 @@ def read_output(args: dict) -> str:
                                  max_tokens=min(args.get("max_output_tokens", TOOL_PAGE_MAX_TOKENS),
                                                 TOOL_PAGE_MAX_TOKENS))
             path.touch()
-        result = f"[{output_id}, lines {page['start_line']}-{page['end_line']}]\n" + page["content"]
-        if page["truncated"]:
-            result += (f"\n[继续使用 read_tool_output: output_id={output_id}"
-                       f" offset={page['next_offset']}"
-                       + (f" column_offset={page['next_column']}" if page['next_column'] is not None else "") + "]")
-        return result
+        return page
     except (OSError, ValueError, Timeout) as exc:
         raise ToolExecutionError("output cache unavailable") from exc
+
+
+def read_output(args: dict) -> str:
+    page = read_output_page(args)
+    output_id = args["output_id"]
+    result = f"[{output_id}, lines {page['start_line']}-{page['end_line']}]\n" + page["content"]
+    if page["truncated"]:
+        result += (f"\n[继续使用 read_tool_output: output_id={output_id}"
+                   f" offset={page['next_offset']}"
+                   + (f" column_offset={page['next_column']}" if page['next_column'] is not None else "") + "]")
+    return result
 
 
 def output_reference(output_id):

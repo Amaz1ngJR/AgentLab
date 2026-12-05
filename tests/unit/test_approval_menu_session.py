@@ -23,6 +23,7 @@ from prompt_toolkit.application.current import (
     get_app_or_none,
     get_app_session,
 )
+from prompt_toolkit.data_structures import Size
 from prompt_toolkit.input import create_pipe_input
 from prompt_toolkit.output import DummyOutput
 
@@ -165,6 +166,87 @@ def test_menu_does_not_steal_the_composer_app(fake_tty):
         assert result == "no"
         assert holder["app"] is not composer_app
         assert not holder["app"]._is_running
+
+
+def test_long_menu_choice_wraps_and_can_be_read_by_paging(fake_tty, monkeypatch):
+    size = Size(rows=10, columns=38)
+
+    class NarrowOutput(DummyOutput):
+        def get_size(self):
+            return size
+
+    frames = []
+    keys = iter(["\x1b[B", "\x1b[A", "\x1b[6~", "\x1b[B", "\r"])
+
+    def record_frame(app):
+        if app.is_done:
+            return
+        screen = app.renderer.last_rendered_screen
+        frames.append("\n".join(
+            "".join(screen.data_buffer[y][x].char for x in range(size.columns))
+            for y in range(screen.height)
+        ))
+        pipe.send_text(next(keys, "\r"))
+
+    class RecordingApplication(menu_module.Application):
+        def __init__(self, **kwargs):
+            super().__init__(after_render=record_frame, **kwargs)
+
+    monkeypatch.setattr(menu_module, "Application", RecordingApplication)
+    with create_pipe_input() as pipe, create_app_session(input=pipe, output=NarrowOutput()):
+        result = menu_module.select_menu([
+            ("方案开头" + "详细" * 65 + "末尾标记", "first"),
+            ("另一方案", "second"),
+        ], title="请选择方案")
+
+    assert "❯ 1. 方案开头" in frames[0]
+    assert "    详细" in frames[0]
+    assert "末尾标记" not in frames[0]
+    assert "❯ 2. 另一方案" in frames[1]
+    assert "❯ 1. 方案开头" in frames[2]
+    assert "末尾标记" in frames[3]
+    assert "当前 1 · PgUp/PgDn" in frames[3]
+    assert "❯ 2. 另一方案" in frames[4]
+    assert result == "second"
+
+
+def test_menu_reflows_when_terminal_shrinks(fake_tty, monkeypatch):
+    class ResizableOutput(DummyOutput):
+        size = Size(rows=24, columns=90)
+
+        def get_size(self):
+            return self.size
+
+    output = ResizableOutput()
+    frames = []
+
+    def record(app):
+        if app.is_done:
+            return
+        screen = app.renderer.last_rendered_screen
+        frames.append([
+            "".join(screen.data_buffer[y][x].char for x in range(output.size.columns))
+            for y in range(screen.height)
+        ])
+        if len(frames) == 1:
+            output.size = Size(rows=10, columns=38)
+            app.invalidate()
+        else:
+            pipe.send_text("\r")
+
+    class RecordingApplication(menu_module.Application):
+        def __init__(self, **kwargs):
+            super().__init__(after_render=record, **kwargs)
+
+    monkeypatch.setattr(menu_module, "Application", RecordingApplication)
+    with create_pipe_input() as pipe, create_app_session(input=pipe, output=output):
+        result = menu_module.select_menu([("详细说明" * 7 + "末尾标记", "first"), ("跳过", "second")])
+
+    wide, narrow = frames
+    assert any("❯ 1." in row and "末尾标记" in row for row in wide)
+    assert any("末尾标记" in row for row in narrow)
+    assert all("❯ 1." not in row for row in narrow if "末尾标记" in row)
+    assert result == "first"
 
 
 def test_menu_returns_while_a_composer_app_is_running(fake_tty):

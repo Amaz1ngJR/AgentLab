@@ -74,6 +74,7 @@ LOOP_BUDGET_EXHAUSTED = "loop_budget_exhausted"
 WORKTREE_PREPARED = "worktree_prepared"
 PLAN_FALLBACK = "plan_fallback"
 SUBAGENT_STARTED = "subagent_started"
+SUBAGENT_PROGRESS = "subagent_progress"
 SUBAGENT_COMPLETED = "subagent_completed"
 
 

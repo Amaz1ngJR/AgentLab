@@ -65,3 +65,56 @@ def truncate_to_width(text: str, limit: int, ellipsis: str = "…") -> str:
         out.append(ch)
         width += w
     return "".join(out) + ellipsis
+
+
+def wrap_display_line(
+    text: str,
+    width: int,
+    *,
+    continuation_indent: str | None = None,
+) -> list[str]:
+    """按终端显示宽度换行，兼容中文宽字符并保留续行缩进。"""
+    width = max(1, width)
+    text = text.expandtabs(4)
+    if display_width(text) <= width:
+        return [text]
+
+    if continuation_indent is None:
+        leading = text[:len(text) - len(text.lstrip())]
+        continuation_indent = leading + "  "
+    continuation_indent = truncate_to_width(
+        continuation_indent,
+        max(0, width - 1),
+        ellipsis="",
+    )
+
+    rows: list[str] = []
+    remaining = text
+    first = True
+    while remaining:
+        prefix = "" if first else continuation_indent
+        room = max(1, width - display_width(prefix))
+        used = 0
+        end = 0
+        last_space = 0
+        for index, char in enumerate(remaining):
+            char_width = display_width(char)
+            if used + char_width > room:
+                break
+            used += char_width
+            end = index + 1
+            if char.isspace():
+                last_space = end
+
+        # 极窄终端遇到双宽字符时也必须向前推进，避免死循环。
+        if end == 0:
+            end = 1
+        if end < len(remaining) and last_space:
+            end = last_space
+
+        chunk = remaining[:end].rstrip()
+        remaining = remaining[end:].lstrip()
+        rows.append(prefix + chunk)
+        first = False
+
+    return rows or [""]

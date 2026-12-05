@@ -20,7 +20,6 @@
 """
 from __future__ import annotations
 
-import os
 import sys
 from typing import TYPE_CHECKING, Optional, TypeVar
 
@@ -32,7 +31,7 @@ from prompt_toolkit.layout.containers import HSplit, Window
 from prompt_toolkit.layout.controls import FormattedTextControl
 from prompt_toolkit.styles import Style
 
-from app.util.text import display_width, truncate_to_width
+from app.util.text import display_width, truncate_to_width, wrap_display_line as _wrap_display_line
 
 if TYPE_CHECKING:
     from app.agent.cancel import CancelToken
@@ -46,80 +45,6 @@ _MENU_STYLE = Style.from_dict({
     "shortcut": "fg:#888888",        # 灰色:数字快捷键
     "footer": "fg:#666666 italic",   # 暗灰斜体:键位说明
 })
-
-
-def _get_terminal_height() -> int:
-    """获取终端高度（行数）。拿不到就按 24 行保守估计。"""
-    try:
-        return os.get_terminal_size().lines
-    except (OSError, AttributeError, ValueError):
-        return 24
-
-
-def _get_terminal_width() -> int:
-    """获取终端宽度（列数）。拿不到就按 80 列保守估计。"""
-    try:
-        return max(20, os.get_terminal_size().columns)
-    except (OSError, AttributeError, ValueError):
-        return 80
-
-
-def _visible_rows() -> int:
-    """菜单可占用的行数。留 1 行余量，避免贴着屏幕底边被裁。"""
-    return max(8, _get_terminal_height() - 1)
-
-
-def _wrap_display_line(
-    text: str,
-    width: int,
-    *,
-    continuation_indent: str | None = None,
-) -> list[str]:
-    """按终端显示宽度换行，兼容中文宽字符并保留续行缩进。"""
-    width = max(1, width)
-    text = text.expandtabs(4)
-    if display_width(text) <= width:
-        return [text]
-
-    if continuation_indent is None:
-        leading = text[:len(text) - len(text.lstrip())]
-        continuation_indent = leading + "  "
-    continuation_indent = truncate_to_width(
-        continuation_indent,
-        max(0, width - 1),
-        ellipsis="",
-    )
-
-    rows: list[str] = []
-    remaining = text
-    first = True
-    while remaining:
-        prefix = "" if first else continuation_indent
-        room = max(1, width - display_width(prefix))
-        used = 0
-        end = 0
-        last_space = 0
-        for index, char in enumerate(remaining):
-            char_width = display_width(char)
-            if used + char_width > room:
-                break
-            used += char_width
-            end = index + 1
-            if char.isspace():
-                last_space = end
-
-        # 极窄终端遇到双宽字符时也必须向前推进，避免死循环。
-        if end == 0:
-            end = 1
-        if end < len(remaining) and last_space:
-            end = last_space
-
-        chunk = remaining[:end].rstrip()
-        remaining = remaining[end:].lstrip()
-        rows.append(prefix + chunk)
-        first = False
-
-    return rows or [""]
 
 
 def _wrap_display_lines(lines: list[str], width: int) -> list[str]:
@@ -151,11 +76,8 @@ def select_menu(
       cancel        - 可选取消令牌；取消时关闭菜单并返回 None
 
     长内容处理:
-      header 可能很长(几十行的 shell 命令)。整块菜单一旦超过终端高度,
-      prompt_toolkit 的内联渲染会把超出的部分*裁掉*而不是滚动 —— 被裁掉的正好是
-      底部的选项，用户就没法审批了。所以这里给"标题+选项+footer"预留固定行数
-      (永远可见)，header 只拿剩下的行数做可滚动视口：内容一行不删，看不全的
-      用 Ctrl+U / Ctrl+D(或 PgUp/PgDn)滚。
+      标题和选项按显示宽度换行。方向键选中时会把对应选项带入视口，
+      PgUp/PgDn 可逐页阅读长选项；Ctrl+U/Ctrl+D 优先滚动审批说明。
 
     非 TTY(管道 / 重定向)时从 stdin 读一行数字作为简化输入。这条路径读行期间
     无法被取消令牌打断，只在读之前和读之后各检查一次；取消令牌的即时关闭
@@ -170,28 +92,72 @@ def select_menu(
         result = _select_menu_fallback(choices, header_lines, title)
         return None if cancel is not None and cancel.cancelled else result
 
-    # 最右侧留一列，避免部分终端在写满最后一列时自行再换一行。
-    content_width = max(10, _get_terminal_width() - 1)
-    header_lines = _wrap_display_lines(list(header_lines or []), content_width)
-    title = truncate_to_width(title.replace("\n", " "), content_width)
-    footer = truncate_to_width(footer.replace("\n", " "), content_width)
+    source_header = list(header_lines or [])
+    state = {"index": 0, "result": None, "cancelled": False, "offset": 0, "body_offset": 0}
 
-    # 标题 + 选项 + 空行 + footer 始终优先可见；header 使用剩余空间。
-    fixed_rows = len(choices) + 3
-    available = _visible_rows()
-    # header 与交互区之间还需要一行空白，因此从预算中扣除。
-    header_budget = max(0, available - fixed_rows - 1) if header_lines else 0
-    scrollable = len(header_lines) > header_budget
-    # 空间足够时留一行显示滚动位置；极矮终端优先展示审批内容本身。
-    show_scroll_hint = scrollable and header_budget >= 2
-    viewport_rows = header_budget - (1 if show_scroll_hint else 0)
-    max_offset = max(0, len(header_lines) - viewport_rows)
+    size = None
+    content_width = header_budget = viewport_rows = max_offset = body_budget = body_max_offset = 0
+    scrollable = show_scroll_hint = False
+    body_rows = []
+    choice_starts = []
 
-    # 当前光标位置 / header 滚动偏移(可变,在闭包里被键位 handler 修改)
-    state = {"index": 0, "result": None, "cancelled": False, "offset": 0}
+    def reflow(columns, rows):
+        nonlocal size, content_width, header_lines, body_rows, choice_starts
+        nonlocal header_budget, body_budget, body_max_offset, scrollable
+        nonlocal show_scroll_hint, viewport_rows, max_offset
+        new_size = (columns, rows)
+        if size == new_size:
+            return
+        resized = size is not None
+        size = new_size
+        # 最右侧留一列，避免部分终端在写满最后一列时自行再换一行。
+        content_width = max(1, columns - 1)
+        header_lines = _wrap_display_lines(source_header, content_width)
+        body_rows = [(None, "", line) for line in _wrap_display_lines([title], content_width)]
+        choice_starts = []
+        for i, (label, _) in enumerate(choices):
+            choice_starts.append(len(body_rows))
+            number = f"{i + 1}. "
+            label_width = content_width - display_width("  " + number)
+            lines = [
+                line
+                for source in str(label).splitlines() or [""]
+                for line in _wrap_display_line(source, label_width, continuation_indent="")
+            ]
+            body_rows.append((i, number, lines[0]))
+            body_rows.extend((i, " " * len(number), line) for line in lines[1:])
+        choice_starts.append(len(body_rows))
+
+        # 给 footer 留两行。正文超长时，仍保留可滚动的审批说明。
+        available = max(3, rows - 1)
+        body_budget = available - 2
+        header_budget = 0
+        if header_lines and body_budget >= 4:
+            header_budget = min(
+                len(header_lines) + 1,
+                max(body_budget // 3, body_budget - len(body_rows)),
+            )
+        body_budget -= header_budget
+        body_max_offset = max(0, len(body_rows) - body_budget)
+        scrollable = len(header_lines) > header_budget
+        # 空间足够时留一行显示滚动位置；极矮终端优先展示审批内容本身。
+        show_scroll_hint = scrollable and header_budget >= 2
+        viewport_rows = header_budget - int(show_scroll_hint)
+        max_offset = max(0, len(header_lines) - viewport_rows)
+
+        state["offset"] = min(state["offset"], max_offset)
+        if resized:
+            state["body_offset"] = 0
+            _move(0)
+
+    def height():
+        dimensions = app.output.get_size()
+        reflow(dimensions.columns, dimensions.rows)
+        return header_budget + min(len(body_rows), body_budget) + 2
 
     def render() -> FormattedText:
         """每次渲染都重新生成所有行(prompt_toolkit 会自动重绘)。"""
+        height()
         out: list[tuple[str, str]] = []
         # header:黄色,展示待审批工具上下文
         if header_lines and header_budget:
@@ -216,54 +182,71 @@ def select_menu(
             else:
                 for line in header_lines:
                     out.append(("class:header", line + "\n"))
-            out.append(("", "\n"))
-        # title:黄色加粗审批问题
-        out.append(("class:title", title + "\n"))
-        # choices: 当前项前 ❯ + 蓝色,其余前 2 空格
-        for i, (label, _) in enumerate(choices):
-            prefix = "❯ " if i == state["index"] else "  "
-            number = f"{i + 1}. "
-            label_width = max(1, content_width - display_width(prefix + number))
-            fitted_label = truncate_to_width(
-                str(label).replace("\n", " "),
-                label_width,
-            )
-            num_style = "class:selected" if i == state["index"] else "class:shortcut"
-            text_style = "class:selected" if i == state["index"] else ""
+            if len(header_lines) < header_budget:
+                out.append(("", "\n"))
+        start = state["body_offset"]
+        for row_index in range(start, min(start + body_budget, len(body_rows))):
+            i, number, line = body_rows[row_index]
+            if i is None:
+                out.append(("class:title", line + "\n"))
+                continue
+            selected = i == state["index"]
+            # 滚到选项续行时，视口第一行也提示它是当前选项。
+            prefix = "❯ " if selected and row_index in (choice_starts[i], start) else "  "
+            num_style = "class:selected" if selected else "class:shortcut"
+            text_style = "class:selected" if selected else ""
             out.append((num_style, prefix + number))
-            out.append((text_style, fitted_label + "\n"))
-        # footer: 暗灰斜体
-        out.append(("", "\n"))
-        out.append(("class:footer", footer))
+            out.append((text_style, line + "\n"))
+        # 翻页不改变选择，即使当前项滚出屏幕也显示它的编号。
+        hint = f"当前 {state['index'] + 1} · PgUp/PgDn 翻页" if body_max_offset else ""
+        out.append(("class:footer", truncate_to_width(hint, content_width) + "\n"))
+        out.append(("class:footer", truncate_to_width(footer.replace("\n", " "), content_width)))
         return FormattedText(out)
 
     kb = KeyBindings()
+
+    def _move(step: int) -> None:
+        index = state["index"] = (state["index"] + step) % len(choices)
+        first, end = choice_starts[index:index + 2]
+        earliest = min(first, end - body_budget)
+        offset = max(earliest, min(first, state["body_offset"]))
+        state["body_offset"] = max(0, min(body_max_offset, offset))
 
     @kb.add("up")
     @kb.add("c-p")
     @kb.add("k")
     def _up(event):
-        state["index"] = (state["index"] - 1) % len(choices)
+        _move(-1)
 
     @kb.add("down")
     @kb.add("c-n")
     @kb.add("j")
     def _down(event):
-        state["index"] = (state["index"] + 1) % len(choices)
+        _move(1)
 
-    # header 滚动:方向键已经被选项占用，这里用 Ctrl+U/Ctrl+D 与 PgUp/PgDn。
-    def _scroll(delta: int) -> None:
-        state["offset"] = max(0, min(max_offset, state["offset"] + delta))
+    def _scroll(direction: int, *, prefer_body: bool) -> None:
+        if body_max_offset and (prefer_body or not (header_budget and scrollable)):
+            step = max(1, body_budget - 1)
+            state["body_offset"] = max(0, min(body_max_offset, state["body_offset"] + direction * step))
+        elif header_budget:
+            step = max(1, viewport_rows // 2)
+            state["offset"] = max(0, min(max_offset, state["offset"] + direction * step))
 
     @kb.add("c-u")
-    @kb.add("pageup")
     def _scroll_up(event):
-        _scroll(-max(1, viewport_rows // 2))
+        _scroll(-1, prefer_body=False)
 
     @kb.add("c-d")
-    @kb.add("pagedown")
     def _scroll_down(event):
-        _scroll(max(1, viewport_rows // 2))
+        _scroll(1, prefer_body=False)
+
+    @kb.add("pageup")
+    def _page_up(event):
+        _scroll(-1, prefer_body=True)
+
+    @kb.add("pagedown")
+    def _page_down(event):
+        _scroll(1, prefer_body=True)
 
     @kb.add("enter")
     def _enter(event):
@@ -289,22 +272,11 @@ def select_menu(
 
     # Window 高度必须是确定值,且不能超过终端可用行数 —— 超了 prompt_toolkit 会
     # 裁掉底部(也就是选项),而不是滚动。
-    if header_lines and header_budget:
-        header_rows = (
-            viewport_rows + (1 if show_scroll_hint else 0)
-            if scrollable
-            else len(header_lines)
-        )
-        total_lines = header_rows + fixed_rows + 1
-    else:
-        total_lines = fixed_rows
-    total_lines = min(total_lines, available)
-
     app = Application(
         layout=Layout(HSplit([
             Window(
                 FormattedTextControl(render),
-                height=total_lines,
+                height=height,
                 wrap_lines=False,
             )
         ])),

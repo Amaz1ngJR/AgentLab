@@ -471,11 +471,12 @@ def test_terminal_repaint_preserves_partial_output_and_final_line(columns):
                 sys.stdout.write(chunk)
                 sys.stdout.flush()
                 time.sleep(0.25)
+            live.run_status = "completed"
             return "done"
 
         assert live.run(work, CancelToken()) == "done"
         pipe.send_text("exit\r")
-        assert prompt.prompt("NEXT> ") == "exit"
+        assert prompt.prompt(live.composer.message(live.message)) == "exit"
     screen = pyte.HistoryScreen(columns, 24, history=1000)
     # A real terminal's output processing returns to column zero on newline.
     screen.set_mode(pyte.modes.LNM)
@@ -486,7 +487,10 @@ def test_terminal_repaint_preserves_partial_output_and_final_line(columns):
     compact = "".join(visible.split())
     assert "开头：已有的EnhancedFLV支持。" in compact
     assert "DLL或声音Windows播放已修复。" in compact
-    assert not any("已修复。" in row and "NEXT>" in row for row in rows)
+    assert "Thinking…" not in visible
+    assert "Done" in visible
+    assert visible.count("[player] >") == 1
+    assert "[player] > exit" in visible
 
 
 def test_line_buffer_flush_preserves_prefix_and_final_tail():

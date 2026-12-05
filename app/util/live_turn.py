@@ -151,6 +151,7 @@ class LiveTurnInput:
         self.status = "Thinking… · 启动中"
         self.composer.activity = ""
         self.composer.reset_usage()
+        self.composer.reset_subagents()
         self.run_status = ""
         done = self._loop.create_future()
         previous_bindings = self.prompt.key_bindings
@@ -245,8 +246,16 @@ class LiveTurnInput:
             finally:
                 clear_background_reader(self)
                 if input_task is not None:
-                    input_task.cancel()
-                    await asyncio.gather(input_task, return_exceptions=True)
+                    app = self.prompt.app
+                    erase_when_done = app.erase_when_done
+                    # The turn stopped the live editor. Its transient status
+                    # and draft should disappear before the next prompt opens.
+                    app.erase_when_done = True
+                    try:
+                        input_task.cancel()
+                        await asyncio.gather(input_task, return_exceptions=True)
+                    finally:
+                        app.erase_when_done = erase_when_done
                 self.composer.finish_turn(
                     cancelled=token.cancelled, failed=token.reason == "input_worker_error",
                     run_status=self.run_status,

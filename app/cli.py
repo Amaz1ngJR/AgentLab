@@ -23,6 +23,7 @@ import sys
 import threading
 import time
 import uuid
+from collections import deque
 from contextlib import contextmanager
 from pathlib import Path
 from typing import Optional
@@ -655,7 +656,7 @@ class _Spinner:
         """从 task_store 取最新快照,渲染成行列表。store=None 或空时返回 []。"""
         if self._task_store is None:
             return []
-        return _format_task_lines(self._task_store.all())
+        return _format_task_lines(self._task_store.turn_tasks())
 
     def _commit_tasks(self) -> None:
         """一次性把任务面板打印到滚动历史(每步只调一次)。空任务则什么都不打。
@@ -673,11 +674,13 @@ class _Spinner:
         self._tasks_committed = True
         task_lines = self._task_lines()
         if not task_lines:
+            if self._panel_state is not None:
+                self._panel_state["last"] = None
             return
         # 跨 spinner 去重:面板签名与上次相同则不重复提交
         # 签名只基于任务状态和内容，排除会变化的时间字段
         if self._panel_state is not None:
-            tasks = self._task_store.all() if self._task_store else []
+            tasks = self._task_store.turn_tasks() if self._task_store else []
             signature = _generate_task_signature(tasks)
             if signature == self._panel_state.get("last"):
                 return
@@ -1065,23 +1068,23 @@ def _reset_shell_snapshot() -> None:
     _SHELL_TARGETS.clear()
 
 
-def _tool_result_failed(ev) -> bool:
-    """展示层的失败判定：shell 非零退出是正常工具结果，但对用户仍应显示为失败。"""
-    if ev.tool_error:
-        return True
-    if ev.tool_name != "shell":
-        return False
-    from app.tools.builtin.shell import reported_exit_code
-    return reported_exit_code(ev.tool_output or "") not in (None, 0)
-
-
 def _print_tool_result(ev) -> None:
-    from app.util.tool_display import render_tool_result
-    failed = _tool_result_failed(ev)
+    from app.util.tool_display import ToolOutputView, render_tool_result
+    composer = getattr(_LIVE_INPUT, "composer", None)
+    record = getattr(composer, "record_tool_output", None)
+    number = record(ToolOutputView.from_event(ev), workspace_root()) if record else None
     block = render_tool_result(ev.tool_name, ev.tool_input, ev.tool_output,
-          error=failed, elapsed=ev.elapsed_seconds, width=min(_term_width(), 120))
-    block = block.replace("●", _colorize("●", _ANSI_RED if failed else _ANSI_GREEN), 1)
+          error=ev.tool_error, elapsed=ev.elapsed_seconds, width=min(_term_width(), 120),
+          colorize_marker=lambda marker, failed: _colorize(marker, _ANSI_RED if failed else _ANSI_GREEN),
+          output_number=number)
     print(block, flush=True)
+
+
+def _finish_tool_preview(ev: TurnEvent | RunEvent) -> None:
+    if ev.tool_name in {"write_file", "edit_file", "edit_file_outside_workspace"} and ev.kind in {
+        "tool_result", "tool_denied", "tool_cancelled", run_events.TOOL_COMPLETED, run_events.TOOL_DENIED,
+    }:
+        _close_active_vscode_diff()
 
 
 def _print_cancelled_tool(ev: TurnEvent | RunEvent) -> None:
@@ -1093,6 +1096,7 @@ def _print_cancelled_tool(ev: TurnEvent | RunEvent) -> None:
 
 
 def _print_event(ev: TurnEvent) -> None:
+    _finish_tool_preview(ev)
     if ev.kind == "tool_call":
         if _LIVE_INPUT is not None:
             from app.util.tool_display import activity_label
@@ -1109,16 +1113,12 @@ def _print_event(ev: TurnEvent) -> None:
         _print_tool_result(ev)
         if ev.tool_name == "shell" and not ev.tool_error:
             _render_shell_diff()
-        # write_file/edit_file 允许后关闭 VS Code diff
-        if ev.tool_name in ("write_file", "edit_file") and not ev.tool_error:
-            _close_active_vscode_diff()
     elif ev.kind == "tool_denied":
         print(_approval_text(f"    [denied] 已拒绝 {ev.tool_name}"), flush=True)
-        # write_file/edit_file 拒绝后也关闭 VS Code diff
-        if ev.tool_name in ("write_file", "edit_file"):
-            _close_active_vscode_diff()
     elif ev.kind == "tool_cancelled":
         _print_cancelled_tool(ev)
+    elif ev.kind == "progress":
+        _emit_progress_notice(ev.text, marker="→")
     elif ev.kind == "text":
         print(f"\n{_model_text(ev.text)}\n", flush=True)
 
@@ -1132,18 +1132,38 @@ def _print_run_event(ev: RunEvent, panel_state: dict | None = None) -> None:
       - tool_requested / tool_completed / tool_denied:工具调用在 spinner 退出后
         发生,直接打到 stdout。
       - plan_created / task_started:轻量进度提示。
-      - task_updated:不单独打行(spinner 面板已实时反映任务状态)。
+      - plan_updated / task_updated:保留计划变更和失败/阻塞，普通状态留在面板。
       - run_completed / run_failed:打最终任务面板(snapshot)+ 失败原因。
 
     panel_state 供去重:与 spinner 内部的 _commit_tasks 共享同一签名字典,
     避免 RUN_COMPLETED/RUN_FAILED 又重复打印面板。
     """
     kind = ev.kind
-    if ev.payload.get("child_event") and kind in {
+    child_event = ev.payload.get("child_event")
+    if _LIVE_INPUT is not None and child_event:
+        activity = {
+            run_events.SUBAGENT_PROGRESS: "生成中",
+            run_events.APPROVAL_REQUIRED: "等待审批",
+            run_events.TOOL_COMPLETED: "整理工具结果",
+            run_events.TOOL_DENIED: "工具请求未获批准",
+        }.get(kind)
+        if kind == run_events.TOOL_REQUESTED:
+            from app.util.tool_display import activity_label
+            activity = f"执行 {activity_label(ev.tool_name, ev.tool_input)}"
+        if activity is not None:
+            _LIVE_INPUT.composer.update_subagent(ev.payload, activity=activity)
+            _LIVE_INPUT.invalidate()
+    if kind == run_events.SUBAGENT_PROGRESS:
+        return
+    if child_event and kind in {
         run_events.RUN_STARTED, run_events.RUN_COMPLETED, run_events.RUN_FAILED,
-        run_events.PLAN_CREATED, run_events.TASK_UPDATED,
+        run_events.PLAN_CREATED, run_events.PLAN_UPDATED, run_events.TASK_UPDATED,
     }:
         return  # 子 run 不渲染为父任务完成面板。
+    _finish_tool_preview(ev)
+    if _LIVE_INPUT is not None and kind in {run_events.SUBAGENT_STARTED, run_events.SUBAGENT_COMPLETED}:
+        _LIVE_INPUT.composer.update_subagent(ev.payload)
+        _LIVE_INPUT.invalidate()
     if kind == run_events.SUBAGENT_STARTED:
         p = ev.payload
         print(f"  ↳ 子 Agent {p.get('subagent_id')} [{p.get('role')}] 开始", flush=True)
@@ -1157,7 +1177,7 @@ def _print_run_event(ev: RunEvent, panel_state: dict | None = None) -> None:
         if ev.text:
             print(f"\n{_model_text(ev.text)}\n", flush=True)
     elif kind == run_events.TOOL_REQUESTED:
-        if _LIVE_INPUT is not None:
+        if _LIVE_INPUT is not None and not child_event:
             from app.util.tool_display import activity_label
             _LIVE_INPUT.composer.activity = f"执行 {activity_label(ev.tool_name, ev.tool_input)}"
             _LIVE_INPUT.invalidate()
@@ -1177,14 +1197,8 @@ def _print_run_event(ev: RunEvent, panel_state: dict | None = None) -> None:
         _print_tool_result(ev)
         if ev.tool_name == "shell" and not ev.tool_error:
             _render_shell_diff()
-        # write_file/edit_file 允许后关闭 VS Code diff(与 Claude Code 对齐)
-        if ev.tool_name in ("write_file", "edit_file") and not ev.tool_error:
-            _close_active_vscode_diff()
     elif kind == run_events.TOOL_DENIED:
         print(_approval_text(f"    [denied] 已拒绝 {ev.tool_name}"), flush=True)
-        # write_file/edit_file 拒绝后也关闭 VS Code diff
-        if ev.tool_name in ("write_file", "edit_file"):
-            _close_active_vscode_diff()
     elif kind == "tool_cancelled":
         _print_cancelled_tool(ev)
     elif kind == run_events.MODE_SELECTED:
@@ -1197,6 +1211,16 @@ def _print_run_event(ev: RunEvent, panel_state: dict | None = None) -> None:
             # 这样避免了 PLAN_CREATED 后紧接着第一个任务开始时重复打印
             print(f"\n  ✻ 计划:{len(tasks)} 个子任务", flush=True)
             # 不更新 panel_state，让 spinner 的第一次 _commit_tasks 正常打印
+    elif kind == run_events.PLAN_UPDATED:
+        _emit_progress_notice(ev.text, marker="✻")
+    elif kind == run_events.TASK_UPDATED and ev.task_status in {"blocked", "failed"} and not ev.payload.get("added"):
+        from app.agent.progress import progress_line
+
+        task = next((task for task in ev.payload.get("tasks", []) if task["id"] == ev.task_id), {})
+        title = progress_line(task.get("content") or ev.task_id, 72)
+        reason = progress_line(task.get("error") or ev.text)
+        label = "任务受阻" if ev.task_status == "blocked" else "任务失败"
+        _emit_progress_notice(f"{label}：{title}" + (f" — {reason}" if reason else ""), marker="⚠")
     elif kind == run_events.RUN_COMPLETED:
         tasks = ev.payload.get("tasks", [])
         if len(tasks) > 1:
@@ -2076,7 +2100,9 @@ def _build_session(auto_approve: bool, profile: str | None) -> RuntimeService:
     ws = workspace_root()
     _print_init(f"workspace: {ws}")
     from app.util.process_sandbox import sandbox_mode
-    _print_init(f"进程沙箱 : {sandbox_mode()}")
+    process_sandbox = sandbox_mode()
+    sandbox_note = "（仅审批，无系统级隔离）" if process_sandbox == "approval-only" else "（不可用时拒绝执行）"
+    _print_init(f"进程沙箱 : {process_sandbox}{sandbox_note}")
 
     # 动态生成工具列表
     from app.tools.builtin import default_tools
@@ -2439,6 +2465,9 @@ _PROMPT_STYLE = Style.from_dict({
     "composer.status": "fg:#d7af87",
     "composer.mode": "fg:#ffd700 bold",
     "composer.hint": "fg:#888888",
+    "composer.agent.running": "fg:#5fafff",
+    "composer.agent.succeeded": "fg:#87af87",
+    "composer.agent.failed": "fg:#d78787",
     "bottom-toolbar": "",
 })
 
@@ -3149,6 +3178,35 @@ def _repl(router: RuntimeService) -> int:
     if sys.stdin.isatty() and sys.stdout.isatty():
         composer = configure_composer(pt_session)
         composer.mode = lambda: bool(router.current and router.current.auto_execute_enabled)
+        recent_outputs = deque(maxlen=40)
+        output_lock = threading.Lock()
+        output_number = 0
+        viewer_task = None
+
+        def record_tool_output(entry, workspace):
+            nonlocal output_number
+            with output_lock:
+                output_number += 1
+                recent_outputs.append((router.current_id, output_number, entry, workspace))
+                return output_number
+
+        composer.record_tool_output = record_tool_output
+
+        @key_bindings.add("c-o")
+        def _view_tool_outputs(event):
+            nonlocal viewer_task
+            if viewer_task is not None and not viewer_task.done():
+                return
+            session_id = router.current_id
+            with output_lock:
+                entries = [(number, entry, workspace) for owner, number, entry, workspace in recent_outputs
+                           if owner == session_id]
+            if not entries:
+                print("当前会话还没有可查看的工具输出。", flush=True)
+                return
+            from app.util.output_viewer import show_tool_outputs
+            viewer_task = event.app.create_background_task(show_tool_outputs(event.app, entries))
+
         pt_session.bottom_toolbar = composer.hints
         pt_session.key_bindings = merge_key_bindings([key_bindings, composer.navigation_bindings])
 
@@ -3419,11 +3477,12 @@ def _repl(router: RuntimeService) -> int:
             # 可带补充说明(/resume <提示>),否则用默认继续指令。
             if line == "/resume" or line.startswith("/resume "):
                 store = getattr(session, "task_store", None)
-                if store is None or store.is_empty():
+                pending_processes = getattr(session, "pending_terminal_sessions", {})
+                if (store is None or store.is_empty()) and not pending_processes:
                     print("没有可继续的任务(任务列表为空)。直接输入新目标即可开始。")
                     continue
-                summary = store.summary()
-                if not summary.get("failed") and not summary.get("pending") \
+                summary = store.summary() if store is not None else {}
+                if not pending_processes and not summary.get("failed") and not summary.get("pending") \
                         and not summary.get("blocked") and not summary.get("in_progress"):
                     print("所有任务都已完成,没有需要继续的任务。")
                     continue

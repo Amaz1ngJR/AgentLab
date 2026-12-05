@@ -1,5 +1,6 @@
 """A bottom composer using native terminal output, selection and scrollback."""
 from contextlib import contextmanager
+from dataclasses import dataclass, replace
 import sys
 import threading
 import time
@@ -12,6 +13,7 @@ from prompt_toolkit.patch_stdout import StdoutProxy
 from prompt_toolkit.application.current import set_app
 from prompt_toolkit.application import run_in_terminal
 from app.util.progress_format import SPINNER_FRAMES, format_duration
+from app.util.text import display_width, truncate_to_width, wrap_display_line
 
 
 # 运行结果 → 结束横幅文案。key 是 AgentSession.last_run_status 的取值集合
@@ -26,6 +28,25 @@ _RUN_STATUS_LABELS: dict[str, tuple[str, str]] = {
 
 # 既没有 run_status（旧调用方 / 交互式中断）也没有 cancelled/failed 标记时的文案。
 _UNKNOWN_END_STATE = "Ended", "本轮结束，完成状态未确认"
+
+_SUBAGENT_STATES = {
+    "running": ("↳", "执行中", "running"),
+    "succeeded": ("✓", "已返回", "succeeded"),
+    "failed": ("×", "失败", "failed"),
+    "blocked": ("!", "受阻", "failed"),
+    "budget_exhausted": ("!", "预算耗尽", "failed"),
+    "cancelled": ("–", "已停止", "hint"),
+}
+
+@dataclass(frozen=True)
+class _SubagentProgress:
+    role: str = ""
+    task: str = ""
+    status: str = "running"
+    activity: str = ""
+    started: float = 0.0
+    elapsed: float | None = None
+    output_tokens: int | None = None
 
 
 def _terminated_state(*, cancelled: bool, failed: bool, run_status: str | None) -> tuple[str, str]:
@@ -82,6 +103,7 @@ class ComposerLayout:
         self._native_sink = sys.stdout
         self.suspended = False
         self._lock = threading.RLock()
+        self._subagents = {}
         self.reset_usage()
         prompt.layout.container.align = VerticalAlign.BOTTOM
         for window in prompt.layout.find_all_windows():
@@ -94,6 +116,70 @@ class ComposerLayout:
         prompt.app.renderer.full_screen = False
         prompt.app.min_redraw_interval = .05
         self.navigation_bindings = KeyBindings()
+
+    def reset_subagents(self):
+        with self._lock:
+            self._subagents.clear()
+
+    def update_subagent(self, payload, *, activity=None):
+        sid = payload.get("subagent_id")
+        if not sid:
+            return
+        with self._lock:
+            now = time.monotonic()
+            started_at = payload.get("started_at")
+            age = max(0, time.time() - started_at) if isinstance(started_at, (int, float)) else 0
+            previous = self._subagents.get(sid, _SubagentProgress(started=now - age))
+            status = payload.get("execution_status", payload.get("status", previous.status))
+            elapsed = previous.elapsed
+            if elapsed is None and status != "running":
+                finished_at = payload.get("finished_at")
+                elapsed = (max(0, finished_at - started_at)
+                           if isinstance(finished_at, (int, float)) and isinstance(started_at, (int, float))
+                           else max(0, now - previous.started))
+            usage = payload.get("usage") or {}
+            output_tokens = usage.get("output_tokens", payload.get("output_tokens", previous.output_tokens))
+            self._subagents[sid] = replace(
+                previous, role=payload.get("role") or previous.role,
+                task=payload.get("task_preview") or previous.task, status=status,
+                activity=previous.activity if activity is None else activity,
+                elapsed=elapsed, output_tokens=output_tokens,
+            )
+
+    def subagent_fragments(self, width, rows):
+        if not self.running or rows < 2:
+            return []
+        with self._lock:
+            agents = list(self._subagents.items())
+        if not agents:
+            return []
+        agents.sort(key=lambda entry: entry[1].status != "running")
+        hidden = max(0, len(agents) - (rows - 1))
+        summary = f"主 Agent · 子任务 {len(agents)}"
+        if hidden:
+            summary += f" · +{hidden}"
+        fragments = [("class:composer.hint", "\n" + truncate_to_width(summary, width))]
+        now = time.monotonic()
+        for sid, agent in agents[:rows - 1]:
+            marker, label, color = _SUBAGENT_STATES.get(agent.status, ("·", "已结束", "hint"))
+            style = "class:composer.hint" if color == "hint" else f"class:composer.agent.{color}"
+            action = agent.activity if agent.status == "running" else ""
+            detail = " · ".join(part for part in (action or agent.task, agent.role) if part)
+            text = f"{marker} {label} #{sid[-6:]}  {detail}".rstrip()
+            text = "".join(ch if ch.isprintable() else " " for ch in text)
+            if width >= 55:
+                elapsed = agent.elapsed if agent.elapsed is not None else now - agent.started
+                metrics = format_duration(elapsed)
+                if agent.output_tokens is not None:
+                    tokens = agent.output_tokens
+                    amount = str(tokens) if tokens < 1000 else f"{tokens / 1000:.1f}k"
+                    metrics += f" · ↓ {amount} tokens"
+                text = truncate_to_width(text, width - display_width(metrics) - 2)
+                padding = width - display_width(text) - display_width(metrics)
+                fragments.extend([(style, "\n" + text), ("class:composer.hint", " " * padding + metrics)])
+            else:
+                fragments.append((style, "\n" + truncate_to_width(text, width)))
+        return fragments
 
     def reset_usage(self):
         with self._lock:
@@ -145,22 +231,24 @@ class ComposerLayout:
     def message(self, message):
         def formatted():
             width = max(1, self.prompt.app.output.get_size().columns - 1)
-            fragments = self.status_fragments() + [("", "\n"), ("class:composer.rule", "─" * width + "\n")]
+            style, status = self.status_fragments()[0]
+            rows = [row for line in status.splitlines()
+                    for row in wrap_display_line(line, width, continuation_indent="  ")]
+            fragments = [(style, "\n".join(rows) + "\n"), ("class:composer.rule", "─" * width + "\n")]
             fragments += list(to_formatted_text(message() if callable(message) else message))
             return fragments
         return formatted
 
     def finish_turn(self, *, cancelled=False, failed=False, run_status=None):
-        details = []
+        details = [time.strftime("%Y-%m-%d %H:%M:%S")]
         if self.started is not None:
             details.append(format_duration(time.monotonic() - self.started))
-        if self.usage_summary:
-            details.append(self.usage_summary)
         title, phase = _terminated_state(
             cancelled=cancelled, failed=failed, run_status=run_status,
         )
-        details.append(phase)
-        self.status = f"{title} ({' · '.join(details)})"
+        self.status = f"{title} ({' · '.join(details)})\n  {phase}"
+        if self.usage_summary:
+            self.status += f" · {self.usage_summary}"
         self.started = None
         self.activity = ""
         self.running = False
@@ -175,12 +263,12 @@ class ComposerLayout:
             frame = SPINNER_FRAMES[int(elapsed * 10) % len(SPINNER_FRAMES)]
             if self.started is not None:
                 details.append(format_duration(elapsed))
-            if self.usage_summary:
-                details.append(self.usage_summary)
             activity = self.activity() if callable(self.activity) else self.activity
             details.append("正在收尾" if self.cancelled else activity or self.phase)
             title = "Stopping…" if self.cancelled else "Thinking…"
             status = f"{title} ({' · '.join(details)})"
+            if self.usage_summary:
+                status += f"\n  {self.usage_summary}"
         return [("class:composer.status", frame + " " + status)]
 
     def append_output(self, text):
@@ -190,14 +278,28 @@ class ComposerLayout:
             self._native_sink.flush()
 
     def hints(self):
-        state = "auto mode on" if self.mode() else "auto mode off"
-        action = "Enter 补充方向 · Esc/Ctrl+C 停止" if self.running else "Enter 发送 · / 命令 · Ctrl+D 退出"
+        state = "自动执行开启" if self.mode() else "自动执行关闭"
+        action = "Enter 补充 · Esc 停止" if self.running else "Enter 发送 · / 命令"
         if self.cancelled:
-            action = "正在停止，可继续编辑 · Enter 留待下一轮发送"
-        width = max(1, self.prompt.app.output.get_size().columns - 1)
-        return [("class:composer.rule", "─" * width + "\n"),
-                ("class:composer.mode", "  » " + state),
-                ("class:composer.hint", " · Ctrl+A 切换 · " + action)]
+            action = "正在停止 · Enter 留待下一轮"
+        size = self.prompt.app.output.get_size()
+        width = max(1, size.columns - 1)
+        fragments = [("class:composer.rule", "─" * width + "\n"),
+                     ("class:composer.hint", action)]
+        used = display_width(action)
+        for style, hint in (("class:composer.hint", "Ctrl+O 查看最近输出"),
+                            ("class:composer.mode", f"Ctrl+A {state}")):
+            hint_width = display_width(hint)
+            if used + 3 + hint_width <= width:
+                fragments.append(("class:composer.hint", " · "))
+                used += 3
+            else:
+                fragments.append(("", "\n"))
+                used = 0
+            fragments.append((style, hint))
+            used += hint_width
+        fragments.extend(self.subagent_fragments(width, min(5, (size.rows - 6) // 2)))
+        return fragments
 
 
 class _ComposerStream:

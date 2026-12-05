@@ -10,6 +10,21 @@ def test_display_width_ascii():
     assert _display_width("hello") == 5
 
 
+def test_plan_revision_and_blocker_stay_visible_without_a_spinner(capsys):
+    from app.agent.events import PLAN_UPDATED, TASK_UPDATED, RunEvent
+    from app.cli import _print_run_event
+
+    _print_run_event(RunEvent(kind=PLAN_UPDATED, text="调整计划：验证共享槽位"))
+    _print_run_event(RunEvent(kind=TASK_UPDATED, task_id="verify", task_status="blocked", payload={
+        "tasks": [{"id": "verify", "content": "验证共享槽位", "error": "审批被拒绝"}],
+    }))
+    _print_run_event(RunEvent(kind=TASK_UPDATED, task_id="verify", task_status="completed"))
+    lines = [line for line in capsys.readouterr().out.splitlines() if line.strip()]
+    assert len(lines) == 2
+    assert "调整计划：验证共享槽位" in lines[0]
+    assert "任务受阻：验证共享槽位 — 审批被拒绝" in lines[1]
+
+
 def test_display_width_chinese():
     # 中文字符显示宽度为 2
     assert _display_width("你好") == 4
