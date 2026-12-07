@@ -602,7 +602,7 @@ models:
   local_qwen3_14b:
     provider: ollama
     model: qwen3:14b
-    base_url: http://127.0.0.1:11434/v1
+    base_url_env: OLLAMA_BASE_URL
     capabilities: [chat, tools, streaming]
     params:
       temperature: 0.2
@@ -616,8 +616,9 @@ models:
 
   cloud_claude:
     provider: anthropic
-    model: ${ANTHROPIC_MODEL}
+    model: claude-fable-5-2
     api_key_env: ANTHROPIC_API_KEY
+    base_url_env: ANTHROPIC_BASE_URL
     capabilities: [chat, tools, streaming]
 ```
 

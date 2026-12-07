@@ -6,6 +6,7 @@ from functools import wraps
 import hashlib
 import json
 from threading import Lock
+from time import monotonic
 from urllib.parse import urlsplit
 from uuid import uuid4
 
@@ -20,6 +21,7 @@ class RequestGroup:
 _observer = ContextVar("model_request_observer", default=None)
 _group: ContextVar[RequestGroup | None] = ContextVar("model_request_group", default=None)
 _attempt: ContextVar[dict | None] = ContextVar("model_request_attempt", default=None)
+_purpose: ContextVar[str | None] = ContextVar("model_request_purpose", default=None)
 
 
 @contextmanager
@@ -29,6 +31,15 @@ def observe_model_requests(observer):
         yield
     finally:
         _observer.reset(token)
+
+
+@contextmanager
+def model_request_purpose(purpose):
+    token = _purpose.set(purpose)
+    try:
+        yield
+    finally:
+        _purpose.reset(token)
 
 
 def copy_request_observer() -> Context:
@@ -78,6 +89,8 @@ def start_request():
     audit = {"call_id": group.call_id, "attempt": group.attempts}
     if routed_group is not None:
         audit["profile_name"] = group.profile_name
+    if purpose := _purpose.get():
+        audit["purpose"] = purpose
     return audit
 
 
@@ -101,6 +114,90 @@ def _gateway_id(base_url):
     if ":" in host:  # Keep IPv6 and port unambiguous.
         host = f"[{host}]"
     return f"{host}:{port}" if port is not None else host
+
+
+def _strip_block_marker(block):
+    """Remove the protocol-level cache_control key from one content block.
+
+    Only block-level markers are protocol fields. Tool input under a tool_use
+    block may legitimately contain a business argument named cache_control,
+    so stripping must not recurse into nested payloads.
+    """
+    if isinstance(block, dict):
+        return {key: value for key, value in block.items() if key != "cache_control"}
+    return block
+
+
+def _flatten_items(items: list) -> list:
+    """Expand messages into comparable content units.
+
+    The cache is a prefix over rendered tokens, so its real granularity is the
+    content block, not the message. Anthropic merges adjacent same-role
+    messages, and tool results or reminders can append blocks to an existing
+    message; comparing whole messages would report those pure appends as
+    prefix rewrites.
+    """
+    flattened = []
+    for item in items:
+        if not isinstance(item, dict):
+            flattened.append({"role": None, "block": item})
+            continue
+        content = item.get("content")
+        blocks = content if isinstance(content, list) else [content]
+        for block in blocks:
+            flattened.append({"role": item.get("role"), "block": _strip_block_marker(block)})
+    return flattened
+
+
+class RequestPrefixTracker:
+    """Hash-only comparison of consecutive request prefixes for one adapter.
+
+    The messages cache is a prefix match: a change inside the overlap of two
+    requests invalidates everything after it. Recording which fixed part
+    changed (model/system/tools) and where the item overlap first diverged
+    makes that failure visible without ever logging request bodies.
+    """
+
+    def __init__(self):
+        self._lock = Lock()
+        self._previous_items: tuple[bytes, ...] = ()
+        self._previous_fixed: dict[str, bytes] = {}
+
+    @staticmethod
+    def _digest(value) -> bytes:
+        # Preserve key order: the cache key is derived from the exact rendered
+        # bytes, so a reordered tool_use.input is a different prefix even when
+        # the mapping is equal. sort_keys would hide exactly that change.
+        encoded = json.dumps(value, ensure_ascii=False, separators=(",", ":"),
+                             default=str).encode("utf-8")
+        return hashlib.sha256(encoded).digest()
+
+    def record(self, *, fixed: dict, items: list) -> None:
+        if _attempt.get() is None:
+            return
+        digests = tuple(self._digest(entry) for entry in _flatten_items(items))
+        parts = {key: self._digest(value) for key, value in fixed.items()}
+        with self._lock:
+            previous = self._previous_items
+            self._previous_items = digests
+            previous_fixed = self._previous_fixed
+            self._previous_fixed = parts
+        common = next((index for index, (before, after) in enumerate(zip(previous, digests))
+                       if before != after), min(len(previous), len(digests)))
+        rewrite = bool(previous) and common < len(previous)
+        changed = sorted(key for key, digest in parts.items()
+                         if key in previous_fixed and previous_fixed[key] != digest)
+        record_attempt(
+            prefix_items=len(digests),
+            prefix_common_items=common if previous else None,
+            prefix_rewritten=rewrite,
+            prefix_changed_parts=",".join(changed) or None,
+        )
+        if rewrite or changed:
+            emit_request_event("model.request.prefix_changed", {
+                "rewrite_at_item": common if rewrite else None,
+                "changed_parts": changed,
+            })
 
 
 class ResponsesRequestPrefix:
@@ -177,6 +274,7 @@ def audited_request(method):
                      status="failed", request_id=None, response_id=None,
                      input_tokens=None, cached_tokens=None, output_tokens=None)
         token = _attempt.set(audit)
+        started = monotonic()
         try:
             response = method(adapter, *args, **kwargs)
             if audit["status"] == "failed":
@@ -191,6 +289,7 @@ def audited_request(method):
             raise
         finally:
             _attempt.reset(token)
+            audit["elapsed_ms"] = round((monotonic() - started) * 1000)
             emit_request_event("model.request.finished", audit)
     return invoke
 

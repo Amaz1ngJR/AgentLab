@@ -65,7 +65,9 @@ class TestWebFetchTool:
 
     def test_tool_registration(self):
         assert WEB_FETCH.name == "web_fetch"
-        assert WEB_FETCH.requires_approval is False
+        # network 风险走审批层：不显式关闭，approval_action 返回工具名。
+        assert WEB_FETCH.requires_approval is None
+        assert WEB_FETCH.approval_action({}) == "web_fetch"
         assert "正文" in WEB_FETCH.description
 
     def test_tool_schema(self):
@@ -286,7 +288,11 @@ class TestFetchAndExtract:
         resp.status_code = 200
         resp.encoding = "utf-8"
         resp.iter_content = MagicMock(return_value=[big_chunk])
-        with patch("requests.get", return_value=resp):
+        # SSRF 校验会做真实 DNS 解析;这里只验证大小/脱敏,直接放行 URL 校验。
+        with (
+            patch("app.tools.builtin.web_fetch._validate_public_http_url", return_value=None),
+            patch("requests.get", return_value=resp),
+        ):
             result = _web_fetch({"url": "https://example.com"})
         assert "error" in result
         assert "too large" in result
@@ -360,7 +366,11 @@ class TestRedaction:
         resp.encoding = "utf-8"
         resp.iter_content = MagicMock(return_value=[html.encode("utf-8")])
 
-        with patch("requests.get", return_value=resp):
+        # SSRF 校验会做真实 DNS 解析;这里只验证大小/脱敏,直接放行 URL 校验。
+        with (
+            patch("app.tools.builtin.web_fetch._validate_public_http_url", return_value=None),
+            patch("requests.get", return_value=resp),
+        ):
             result = _web_fetch({"url": "https://example.com"})
 
         # 原始密钥不应出现在结果中

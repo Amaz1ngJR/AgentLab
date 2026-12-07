@@ -192,6 +192,7 @@ ollama serve
 ```dotenv
 # .env
 ACTIVE_PROFILE=local_qwen3_14b
+OLLAMA_BASE_URL=http://127.0.0.1:11434/v1
 ```
 
 ```bash
@@ -595,7 +596,7 @@ agentlab auth logout chatgpt --account work
 
 模型配置入口：`.env` + `config/models.yaml`。
 
-`.env` 选 profile + 提供凭据：
+`.env` 选 profile，并提供各 provider 的 base URL 与密钥；模型 ID、温度、上下文窗口、推理强度等参数统一在 `config/models.yaml` 的 profile 中维护：
 
 ```env
 ACTIVE_PROFILE=cloud_claude         # 必填,对应 config/models.yaml 中的 profile
@@ -613,10 +614,11 @@ WORKSPACE_ROOT=/Users/you/some-project
 | Profile | 说明 | 需要的环境变量 |
 |---|---|---|
 | `codex` | ChatGPT OAuth + GPT-6.2 Sol | 先运行 `agentlab auth login chatgpt`；`CHATGPT_ACCOUNT` 可选择账号标签 |
-| `cloud_claude` | Anthropic Claude | `ANTHROPIC_AUTH_TOKEN` 或 `ANTHROPIC_API_KEY`（可用 `ANTHROPIC_MODEL` 覆盖型号） |
+| `cloud_claude` | Anthropic Claude | `ANTHROPIC_BASE_URL` + `ANTHROPIC_AUTH_TOKEN`（或 `ANTHROPIC_API_KEY`） |
 | `crs_gpt` | 内部 CRS 网关 GPT-6.2 Astra | `CRS_OAI_URL` + `CRS_OAI_KEY` |
-| `siliconflow` | 硅基流动 SiliconFlow（OpenAI 兼容云端） | `SILICONFLOW_API_KEY`（可选 `SILICONFLOW_MODEL` 覆盖型号） |
-| `local_qwen3_14b` | 本机 Ollama + Qwen3 14B | 无（需先 `ollama pull qwen3:14b`） |
+| `llm_ai` | LLM 网关（OpenAI Responses） | `LLM_AI_BASE_URL` + `LLM_AI_KEY` |
+| `siliconflow` | 硅基流动 SiliconFlow（OpenAI 兼容云端） | `SILICONFLOW_BASE_URL` + `SILICONFLOW_API_KEY` |
+| `local_qwen3_14b` | 本机 Ollama + Qwen3 14B | `OLLAMA_BASE_URL`（如 `http://127.0.0.1:11434/v1`；需先 `ollama pull qwen3:14b`） |
 
 切换 profile：改 `.env` 中 `ACTIVE_PROFILE`，或临时 `python -m app --profile xxx`。
 

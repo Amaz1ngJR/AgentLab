@@ -15,7 +15,13 @@ from app.attachments import materialize_image_block
 from app.models.token_progress import StreamingTokenProgress
 from app.models.stream_normalizer import StreamDeltaNormalizer
 from app.models.openai_adapter import ProviderStreamError
-from app.models.request_audit import audited_request, record_attempt, record_stream, record_usage
+from app.models.request_audit import (
+    RequestPrefixTracker,
+    audited_request,
+    record_attempt,
+    record_stream,
+    record_usage,
+)
 from app.models.protocol import (
     ModelResponse,
     ProgressCallback,
@@ -273,6 +279,67 @@ def _iter_events_with_repaired_snapshot(stream, cancel=None):
         yield event
 
 
+def _cache_marker(ttl: Optional[str]) -> dict:
+    """构造 cache_control；ttl 只接受 "1h"，其余走默认 5 分钟。"""
+    if ttl == "1h":
+        return {"type": "ephemeral", "ttl": "1h"}
+    return {"type": "ephemeral"}
+
+
+def _mark_cache_breakpoint(message: dict, marker: dict) -> bool:
+    """在消息的最后一个 block 上放一个缓存断点，不改动调用方历史。
+
+    ``_normalize_anthropic_messages`` 为每次请求重建消息 dict 和 content list，
+    这里只替换本次请求副本里的元素，原 history 里的 block 不会被写入
+    ``cache_control``。
+    """
+    content = message.get("content")
+    if not isinstance(content, list) or not content:
+        return False
+    message["content"] = [*content[:-1], {**content[-1], "cache_control": dict(marker)}]
+    return True
+
+
+def _apply_cache_breakpoints(
+    messages: list[dict],
+    *,
+    anchor_ttl: Optional[str] = None,
+    tail_ttl: Optional[str] = None,
+) -> None:
+    """在稳定边界上放置缓存断点（连同 system 最多 4 个）。
+
+    Anthropic 的缓存是前缀匹配，断点同时也是后续请求的读取点：
+
+      - 首条 user 消息末尾：会话锚点。长工具循环把移动断点挤出 20 个 position
+        的回看窗口时，仍能从锚点读回前缀。
+      - 最近一条 assistant 消息末尾：一个稳定的完整轮边界。
+      - 最后一块：移动断点，随对话增长前移。
+
+    system 的断点由 ``create_message`` 单独放置，并顺带覆盖 tools。长 TTL 的
+    条目必须排在短 TTL 之前，因此只有锚点使用 ``anchor_ttl``；assistant 边界
+    和移动断点始终用默认短 TTL（它们每轮都会被新内容覆盖）。
+    """
+    marked: set[int] = set()
+    anchor_marker = _cache_marker(anchor_ttl)
+    tail_marker = _cache_marker(tail_ttl)
+
+    def mark(index: int, marker: dict) -> None:
+        if index in marked or len(marked) >= 3:  # 第 4 个留给 system
+            return
+        if _mark_cache_breakpoint(messages[index], marker):
+            marked.add(index)
+
+    for index, message in enumerate(messages):
+        if message.get("role") == "user":
+            mark(index, anchor_marker)
+            break
+    for index in range(len(messages) - 1, -1, -1):
+        if messages[index].get("role") == "assistant":
+            mark(index, tail_marker)
+            break
+    mark(len(messages) - 1, tail_marker)
+
+
 def _materialize_anthropic_messages(messages: list[dict]) -> list[dict]:
     """把内部 file 图片引用转换为 Anthropic Messages 的 base64 source。"""
     converted: list[dict] = []
@@ -366,6 +433,10 @@ class AnthropicAdapter:
         self._client = Anthropic(**kwargs)
         self._cfg = cfg
         self._omit_temperature = cfg.model == "claude-fable-5-2"
+        # None 表示按 provider 默认：Anthropic 的 prompt caching 默认开启，
+        # 只有显式 False 才关闭。
+        self._prompt_cache = cfg.prompt_cache_enabled is not False
+        self._prefix_tracker = RequestPrefixTracker()
 
     def fetch_context_size(self) -> int | None:
         """Use the Models API's declared input limit; never infer it from a model ID."""
@@ -421,6 +492,10 @@ class AnthropicAdapter:
         system_from_msgs, converted = self._split_system(messages)
         converted = _materialize_anthropic_messages(converted)
         system_text = system or system_from_msgs
+        if self._prompt_cache and converted:
+            # 在稳定边界放断点，让下一次请求复用前缀。只标记本次请求的副本，
+            # 不改动调用方的历史。锚点用较长的 TTL 覆盖会话前半段。
+            _apply_cache_breakpoints(converted, anchor_ttl=self._cfg.prompt_cache_ttl)
 
         params: dict[str, Any] = {
             "model": self._cfg.model,
@@ -430,14 +505,20 @@ class AnthropicAdapter:
         }
         if system_text:
             params["system"] = ([{"type": "text", "text": system_text,
-                                  "cache_control": {"type": "ephemeral"}}]
-                                if self._cfg.prompt_cache_enabled else system_text)
+                                  "cache_control": _cache_marker(self._cfg.prompt_cache_ttl)}]
+                                if self._prompt_cache else system_text)
         if self._cfg.top_p is not None:
             params["top_p"] = self._cfg.top_p
         if tools:
             params["tools"] = tools
         if self._omit_temperature:
             params.pop("temperature", None)
+
+        # 前缀诊断：只记录哈希，用于定位缓存被静默改写的位置。
+        self._prefix_tracker.record(
+            fixed={key: params.get(key) for key in ("model", "system", "tools")},
+            items=converted,
+        )
 
         in_tokens = 0
         out_tokens = 0

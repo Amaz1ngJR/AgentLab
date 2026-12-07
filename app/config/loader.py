@@ -86,6 +86,14 @@ def _env_bool(name: str, default: bool = False) -> bool:
     return raw.lower() in ("1", "true", "yes", "on") if raw else default
 
 
+def _env_optional_bool(name: str) -> Optional[bool]:
+    """未设置时返回 None，让调用方区分「显式关闭」和「按 provider 默认」。"""
+    raw = _env(name)
+    if raw is None:
+        return None
+    return raw.strip().lower() in ("1", "true", "yes", "on")
+
+
 def _resolve_env_ref(value: str) -> str:
     """解析 YAML 中的 ${ENV_VAR:-default} 语法。"""
     def replace(m: re.Match) -> str:
@@ -189,6 +197,17 @@ def load_config(profile_name: Optional[str] = None) -> LLMConfig:
             if auto_compact_limit < 0:
                 raise ValueError("LLM_AUTO_COMPACT_TOKEN_LIMIT 必须是非负整数")
 
+    prompt_cache_enabled = _env_optional_bool("LLM_PROMPT_CACHE_ENABLED")
+    if prompt_cache_enabled is None:
+        configured = params.get("prompt_cache_enabled")
+        prompt_cache_enabled = configured if isinstance(configured, bool) else None
+
+    prompt_cache_ttl = _env("LLM_PROMPT_CACHE_TTL") or params.get("prompt_cache_ttl")
+    if prompt_cache_ttl is not None:
+        prompt_cache_ttl = str(prompt_cache_ttl).strip().lower()
+        if prompt_cache_ttl not in {"5m", "1h"}:
+            raise ValueError("LLM_PROMPT_CACHE_TTL 只能是 '5m' 或 '1h'")
+
     return LLMConfig(
         provider=profile.provider,
         model=profile.model,
@@ -203,7 +222,8 @@ def load_config(profile_name: Optional[str] = None) -> LLMConfig:
         max_tokens=max_tokens,
         enable_thinking=enable_thinking,
         reasoning_effort=reasoning_effort,
-        prompt_cache_enabled=_env_bool("LLM_PROMPT_CACHE_ENABLED", default=params.get("prompt_cache_enabled") is True),
+        prompt_cache_enabled=prompt_cache_enabled,
+        prompt_cache_ttl=prompt_cache_ttl,
         profile_name=active_profile,
         chatgpt_account=_env("CHATGPT_ACCOUNT") or "default",
         chatgpt_websocket=(profile.provider == "openai_chatgpt" and _env_bool(

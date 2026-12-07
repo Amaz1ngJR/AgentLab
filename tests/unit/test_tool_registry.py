@@ -1,5 +1,7 @@
 """ToolDescriptor、分级审批和统一审计的离线测试。"""
 
+from unittest.mock import patch
+
 import pytest
 
 from app.tools.builtin import default_tools
@@ -201,36 +203,45 @@ def _registry_with_defaults() -> ToolRegistry:
     return registry
 
 
-def test_schemas_for_task_always_exposes_local_tools():
-    """本地能力不按关键词收敛：问"看下当前改动"也得能跑 git diff。"""
+def test_tool_surface_is_static_across_task_text():
+    """工具面静态：不随任务措辞增删，联网/浏览器工具始终可见。"""
     registry = _registry_with_defaults()
+    baseline = {item["name"] for item in registry.schemas_for_task("解释这个函数")}
+    assert LOCAL_TOOL_NAMES <= baseline
+    assert {"web_search", "web_fetch"} <= baseline
 
-    for task in ("解释这个函数", "看下当前改动", "修改代码并运行测试"):
+    for task in (
+        "查一下最新的官方 changelog",
+        "不要联网，只根据本地代码解释",
+        "请读取 https://example.com/a 并总结",
+        "看下当前改动",
+    ):
         names = {item["name"] for item in registry.schemas_for_task(task)}
-        assert LOCAL_TOOL_NAMES <= names, task
-        assert "web_search" not in names, task
-        assert "web_fetch" not in names, task
+        assert names == baseline, task
 
 
-def test_schemas_for_task_gates_web_tools_behind_explicit_intent():
+def test_web_tools_require_approval_by_default():
+    """联网风险交给 ApprovalPolicy：没有 approved_action 就不执行。"""
     registry = _registry_with_defaults()
+    result, error = registry.execute("web_search", {"query": "x"})
+    assert error is True
+    assert result == "approval required: web_search"
 
-    web = {item["name"] for item in registry.schemas_for_task("查一下最新的官方 changelog")}
-    assert {"web_search", "web_fetch"} <= web
+    # 审批通过后才允许真正执行（离线下两个搜索后端都返回空结果）。
+    with (
+        patch("app.tools.builtin.web_search._search_duckduckgo", return_value=([], None)),
+        patch("app.tools.builtin.web_search._search_with_requests", return_value=([], None)),
+    ):
+        assert registry.execute(
+            "web_search", {"query": "x"}, approved_action="web_search",
+        )[1] is False
 
-    # "文档"/"搜索"/"web" 在普通写码请求里太常见，不能触发联网。
-    for task in ("看下这个函数的文档", "搜索代码里的 retry 逻辑", "起一个 web server"):
-        names = {item["name"] for item in registry.schemas_for_task(task)}
-        assert "web_search" not in names, task
 
-
-def test_schemas_for_task_keeps_used_tools_visible():
-    """调用过的工具必须常驻：历史里留着它的 tool_use。"""
+def test_web_fetch_requires_approval_by_default():
     registry = _registry_with_defaults()
-    registry.execute("web_search", {"query": "x"})
-
-    names = {item["name"] for item in registry.schemas_for_task("解释这个函数")}
-    assert "web_search" in names
+    result, error = registry.execute("web_fetch", {"url": "https://example.com/a"})
+    assert error is True
+    assert result == "approval required: web_fetch"
 
 
 def test_schemas_for_stage_can_explicitly_include_a_tool():

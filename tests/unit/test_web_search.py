@@ -43,7 +43,9 @@ class TestWebSearchTool:
         """工具应该正确注册名称和描述。"""
         assert WEB_SEARCH.name == "web_search"
         assert "互联网" in WEB_SEARCH.description
-        assert WEB_SEARCH.requires_approval is False
+        # network 风险走审批层：不显式关闭，approval_action 返回工具名。
+        assert WEB_SEARCH.requires_approval is None
+        assert WEB_SEARCH.approval_action({}) == "web_search"
 
     def test_tool_schema(self):
         """工具 schema 应该包含必需参数。"""
@@ -69,7 +71,10 @@ class TestWebSearchTool:
 
     def test_max_results_clamping(self):
         """max_results 应该被限制在合理范围内。"""
-        with patch("app.tools.builtin.web_search._search_duckduckgo") as mock_search:
+        with (
+            patch("app.tools.builtin.web_search._search_duckduckgo") as mock_search,
+            patch("app.tools.builtin.web_search._search_with_requests", return_value=([], None)),
+        ):
             mock_search.return_value = ([], None)
 
             # 测试上限
@@ -84,7 +89,10 @@ class TestWebSearchTool:
 
     def test_timeout_clamping(self):
         """timeout 应该被限制在合理范围内。"""
-        with patch("app.tools.builtin.web_search._search_duckduckgo") as mock_search:
+        with (
+            patch("app.tools.builtin.web_search._search_duckduckgo") as mock_search,
+            patch("app.tools.builtin.web_search._search_with_requests", return_value=([], None)),
+        ):
             mock_search.return_value = ([], None)
 
             # 测试上限

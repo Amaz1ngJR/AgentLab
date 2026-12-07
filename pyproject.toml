@@ -10,12 +10,14 @@ readme = "README.md"
 requires-python = ">=3.11"
 
 [project.optional-dependencies]
-test = ["pytest>=8"]
+test = ["pytest>=8", "pytest-xdist>=3"]
 
 [project.scripts]
 agentlab = "app.cli:main"
 
 [tool.pytest.ini_options]
+# 这里不放 -n/--dist：裸 pytest（未装 pytest-xdist）必须能直接运行。
+# 需要并行时显式传入，或设置 PYTEST_ADDOPTS="-n auto --dist loadfile"。
 testpaths = ["tests"]
 markers = [
     "unit: isolated behavior and component contract tests",

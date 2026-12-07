@@ -48,8 +48,15 @@ tests/
 ```bash
 python -m pip install -e ".[test]"
 
-# 默认运行两层，不隐式跳过集成测试
+# 默认串行运行两层（不隐式跳过集成测试）；未装 pytest-xdist 的环境也能直接运行
 python -m pytest -q
+
+# 并行运行（需要 pytest-xdist）：显式传参，或用环境变量固化
+python -m pytest -q -n auto --dist loadfile
+PYTEST_ADDOPTS="-n auto --dist loadfile" python -m pytest -q
+
+# 串行运行：调试、排查顺序依赖或需要确定性输出时
+python -m pytest -q -n 0
 
 # 分层运行
 python -m pytest tests/unit -q
@@ -63,6 +70,8 @@ python -m pytest -m integration -q
 python -m pytest --collect-only -q
 python -m pytest --durations=15 -q
 ```
+
+`pyproject.toml` 不再把 `-n auto --dist loadfile` 写进 `addopts`，避免裸 `pytest`（未装 `pytest-xdist`）启动即报错；CI 显式传入并行参数。并行按文件分发（`--dist loadfile`），同文件用例留在同一 worker 内顺序执行。新增用例不得依赖真实网络、DNS 或固定端口；HTTP/域名解析一律用 mock，否则并行下会互相等待并引入不确定性。
 
 集成测试需要本机可用的 Git；数据和仓库应位于 pytest 临时目录，不需要真实模型凭据、线上数据库或浏览器登录态。缺少 Git 属于环境未就绪，不应把相关测试静默算作通过。现有 MCP 三平台 CI 专项路径不变；完整回归应运行 `python -m pytest tests -q`，不能只跑 unit。
 

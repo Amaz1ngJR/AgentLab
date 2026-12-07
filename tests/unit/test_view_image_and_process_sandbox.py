@@ -25,7 +25,8 @@ def test_view_image_returns_responses_image_without_storing_base64(tmp_path, mon
     registry = ToolRegistry()
     registry.register(make_view_image_tool("test-session", lambda: True))
     with use_workspace_root(workspace):
-        assert "view_image" not in {tool["name"] for tool in registry.schemas_for_task("inspect code")}
+        # 工具面静态：view_image 始终可见，是否可用由运行时按模型视觉能力筛选。
+        assert "view_image" in {tool["name"] for tool in registry.schemas_for_task("inspect code")}
         assert "view_image" in {tool["name"] for tool in registry.schemas_for_task("查看截图")}
         output, error = registry.execute("view_image", {"path": "screenshot.png"})
         assert not error

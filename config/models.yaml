@@ -1,3 +1,11 @@
+# 模型 profile 注册表。
+#
+# 约定：
+#   - base URL 与 API Key 只放 .env，通过 base_url_env / api_key_env 引用；
+#   - 模型 ID、temperature、context_size、max_tokens、reasoning_effort、
+#     prompt cache 等参数统一写在本文件的 profile.params 中；
+#   - 新增模型时：本文件加一个 profile，.env / .env.example 加对应的
+#     <NAME>_BASE_URL 与 <NAME>_API_KEY 两项即可。
 models:
   codex:
     provider: openai_chatgpt
@@ -7,10 +15,12 @@ models:
       reasoning_effort: medium
 
   # ── 本地模型（Ollama）────────────────────────────────────────────────────────
+  # base URL 放 .env 的 OLLAMA_BASE_URL，默认示例：http://127.0.0.1:11434/v1
   local_qwen3_14b:
     provider: ollama
     model: qwen3:14b
-    base_url: http://127.0.0.1:11434/v1
+    base_url_env: OLLAMA_BASE_URL
+    api_key_env: OLLAMA_API_KEY
     capabilities: [chat, tools]
     params:
       temperature: 0.6
@@ -23,12 +33,16 @@ models:
   # 直连官方时设置 ANTHROPIC_API_KEY。
   cloud_claude:
     provider: anthropic
-    model: ${ANTHROPIC_MODEL:-claude-fable-5-2}
+    model: claude-fable-5-2
     auth_token_env: ANTHROPIC_AUTH_TOKEN
     api_key_env: ANTHROPIC_API_KEY
     base_url_env: ANTHROPIC_BASE_URL
     capabilities: [chat, tools, vision]
     params:
+      # Anthropic prompt caching 默认开启；交互式会话把稳定断点缓存 1 小时，
+      # 避免用户停顿超过 5 分钟时每轮全量重写前缀。
+      prompt_cache_ttl: 1h
+      # 显式开启（默认也是开启），便于和两个 OpenAI 网关的配置对照。
       prompt_cache_enabled: true
       temperature: 0.2
       # 单轮输出上限。Claude 的扩展思考内容与正文共用这份预算，4096 会在
@@ -39,20 +53,20 @@ models:
 
   # ── 硅基流动 SiliconFlow（OpenAI 兼容）────────────────────────────────────────
   # 协议同 OpenAI Chat Completions，走 openai_compatible adapter，无需改代码。
-  # 凭据：把 API Key 放进 .env 的 SILICONFLOW_API_KEY，不要写在这里。
-  # 模型 ID 用硅基流动控制台里的完整名（带组织前缀），可用 SILICONFLOW_MODEL 覆盖。
-  #   例：deepseek-ai/DeepSeek-V3 / Qwen/Qwen2.5-72B-Instruct / deepseek-ai/DeepSeek-R1 Qwen/Qwen3-8B
+  # base URL 与 Key 放 .env：SILICONFLOW_BASE_URL / SILICONFLOW_API_KEY。
+  # 模型 ID 直接改下面这一行（用控制台里的完整名，带组织前缀）。
   siliconflow:
-    provider: openai_compatible 
-    model: ${SILICONFLOW_MODEL:-nex-agi/Nex-N2-Pro}
-    base_url: https://api.siliconflow.cn/v1
+    provider: openai_compatible
+    model: nex-agi/Nex-N2-Pro
+    base_url_env: SILICONFLOW_BASE_URL
     api_key_env: SILICONFLOW_API_KEY
     capabilities: [chat, tools]
     params:
       temperature: 0.2
 
-  # ── CRS 网关 GPT 模型（gpt-6.1-sol）──────────────────────────────────────────
-  # 使用内部 CRS 网关访问 GPT-6.1-sol/claude-fable-5 模型，采用 OpenAI Responses API 格式
+  # ── CRS 网关 GPT 模型（gpt-6.2-astra）────────────────────────────────────────
+  # 使用内部 CRS 网关，采用 OpenAI Responses API 格式。
+  # base URL 与 Key 放 .env：CRS_OAI_URL / CRS_OAI_KEY。
   crs_gpt:
     provider: openai
     model: gpt-6.2-astra
@@ -68,3 +82,23 @@ models:
       # OpenAI Responses API 会映射为 reasoning={effort: <值>}；
       # 可用 LLM_REASONING_EFFORT 临时覆盖。网关或模型升级后支持范围可能变化。
       reasoning_effort: high
+      # 发送稳定的 prompt_cache_key，提升网关多副本间的缓存亲和性。
+      # 若网关不支持，router 会在 400 unsupported 时自动去掉并重试。
+      prompt_cache_enabled: true
+
+  # ── LLM 网关（OpenAI Responses API）─────────────────────────────────────────
+  # 先按 crs_gpt 的配置新建独立 profile，方便后续单独调整模型与参数。
+  # base URL 与 Key 放 .env：LLM_AI_BASE_URL / LLM_AI_KEY。
+  llm_ai:
+    provider: openai
+    model: gpt-6.2-astra
+    base_url_env: LLM_AI_BASE_URL
+    api_key_env: LLM_AI_KEY
+    capabilities: [chat, tools, vision, responses_lite]
+    params:
+      temperature: 0.2
+      context_size: 1000000
+      reasoning_effort: high
+      # 发送稳定的 prompt_cache_key，提升网关多副本间的缓存亲和性。
+      # 若网关不支持，router 会在 400 unsupported 时自动去掉并重试。
+      prompt_cache_enabled: true

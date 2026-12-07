@@ -42,7 +42,12 @@ class LLMConfig:
     # 导致 stop_reason=max_tokens 时正文/工具调用还没开始写。默认给足余量。
     max_tokens: int = 16384
     enable_thinking: bool = False  # 深度思考模型：是否请求并展示推理过程
-    prompt_cache_enabled: bool = False  # Opt-in OpenAI Responses cache grouping; no private headers.
+    # None = 按 provider 默认（Anthropic 默认开启 prompt caching；OpenAI 的
+    # prompt_cache_key 仍是 opt-in）。False 显式关闭。
+    prompt_cache_enabled: Optional[bool] = None
+    # Anthropic 缓存 TTL：None/"5m" 用默认 5 分钟，"1h" 用于交互式会话的
+    # 稳定断点（停顿超过 5 分钟时避免每次全量重写）。
+    prompt_cache_ttl: Optional[str] = None
     reasoning_effort: Optional[str] = None  # OpenAI Responses: low/medium/high 等推理强度
     profile_name: Optional[str] = None   # 激活的 profile 名称（如 "cloud_claude"）
     capabilities: list[str] = field(default_factory=list)  # 例 ["chat", "tools", "streaming"]

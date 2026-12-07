@@ -17,12 +17,30 @@ from app.models.openai_adapter import OpenAIAdapter
     ("openai", None, {}),
     ("openai", {}, {}),
     ("openai", {"input_tokens_details": {"cached_tokens": 0}}, {"cache_read_input_tokens": 0}),
+    ("openai", {"input_tokens_details": {"cached_tokens": 0, "cache_creation_tokens": 42}},
+     {"cache_read_input_tokens": 0, "cache_creation_input_tokens": 42}),
+    ("openai", {"input_tokens_details": {"cached_tokens": 0, "cache_write_tokens": 7}},
+     {"cache_read_input_tokens": 0, "cache_creation_input_tokens": 7}),
+    ("openai", {"cache_creation_input_tokens": 9}, {"cache_creation_input_tokens": 9}),
     ("compatible", {"prompt_tokens_details": {"cached_tokens": 15}}, {"cache_read_input_tokens": 15}),
+    ("compatible", {"prompt_tokens_details": {"cached_tokens": 15, "cache_creation_tokens": 3}},
+     {"cache_read_input_tokens": 15, "cache_creation_input_tokens": 3}),
     ("anthropic", {"cache_read_input_tokens": 5, "cache_creation_input_tokens": 0},
      {"cache_read_input_tokens": 5, "cache_creation_input_tokens": 0}),
 ])
 def test_cache_usage(provider, usage, expected):
     assert cache_usage(usage, provider=provider) == expected
+
+
+def test_cache_usage_reads_openai_sdk_extra_fields():
+    usage = SimpleNamespace(
+        input_tokens_details=SimpleNamespace(cached_tokens=9),
+        model_extra={"cache_creation_input_tokens": 11},
+    )
+    assert cache_usage(usage, provider="openai") == {
+        "cache_read_input_tokens": 9,
+        "cache_creation_input_tokens": 11,
+    }
 
 
 @pytest.mark.parametrize("enabled", [True, False])

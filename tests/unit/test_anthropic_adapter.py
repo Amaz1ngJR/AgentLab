@@ -48,6 +48,254 @@ def _config():
                      context_size=8192, timeout_seconds=30, stream=True)
 
 
+@pytest.mark.parametrize("enabled", [False, True])
+def test_history_cache_breakpoints_cover_anchor_turn_and_tail(enabled):
+    from app.models.anthropic_adapter import AnthropicAdapter
+    from app.models.request_audit import model_request_purpose, observe_model_requests
+
+    cfg = _config()
+    cfg.prompt_cache_enabled = enabled
+    question = {"role": "user", "content": "Read the file"}
+    tool_result = {"type": "tool_result", "tool_use_id": "tool-1", "content": "file contents"}
+    history = [
+        question,
+        {"role": "assistant", "content": [
+            {"type": "tool_use", "id": "tool-1", "name": "read_file", "input": {}},
+        ]},
+        {"role": "user", "content": [tool_result]},
+    ]
+    breakpoint = {"type": "ephemeral"} if enabled else None
+    audited = []
+    with patch("anthropic.Anthropic") as sdk:
+        stream = sdk.return_value.messages.stream
+        stream.side_effect = [_sdk_stream([])[0], _sdk_stream([])[0]]
+        adapter = AnthropicAdapter(cfg)
+        with observe_model_requests(lambda kind, payload: audited.append(payload)):
+            with model_request_purpose("context_compaction"):
+                adapter.create_message([question], system="stable")
+            adapter.create_message(history, system="stable")
+
+    first, second = (call.kwargs for call in stream.call_args_list)
+    # 首轮只有一条消息：会话锚点与移动断点去重成同一个。
+    assert first["messages"][0]["content"][-1].get("cache_control") == breakpoint
+    # 多轮：首条 user（锚点）、最近的 assistant（完整轮边界）、最后一块（移动断点）
+    assert second["messages"][0]["content"][-1].get("cache_control") == breakpoint
+    assert second["messages"][1]["content"][-1].get("cache_control") == breakpoint
+    assert second["messages"][-1]["content"][-1].get("cache_control") == breakpoint
+    assert "cache_control" not in tool_result
+    assert audited[0]["purpose"] == "context_compaction"
+    assert audited[0]["elapsed_ms"] >= 0
+    assert "purpose" not in audited[1]
+
+
+def test_cache_breakpoints_stay_within_budget_and_leave_history_untouched():
+    from app.models.anthropic_adapter import AnthropicAdapter
+
+    cfg = _config()
+    cfg.prompt_cache_enabled = True
+    history = [
+        {"role": "user", "content": [{"type": "text", "text": "first"}]},
+        {"role": "assistant", "content": [{"type": "text", "text": "reply"}]},
+        {"role": "user", "content": [{"type": "text", "text": "second"}]},
+        {"role": "assistant", "content": [{"type": "text", "text": "reply2"}]},
+        {"role": "user", "content": [{"type": "text", "text": "third"}]},
+    ]
+    with patch("anthropic.Anthropic") as sdk:
+        sdk.return_value.messages.stream.return_value = _sdk_stream([])[0]
+        AnthropicAdapter(cfg).create_message(history, system="stable")
+
+    params = sdk.return_value.messages.stream.call_args.kwargs
+    block_markers = sum(
+        1 for message in params["messages"] for block in message["content"]
+        if "cache_control" in block
+    )
+    assert block_markers == 3
+    assert params["system"][0]["cache_control"] == {"type": "ephemeral"}
+    # system 自带断点，块级断点不得再分走预算：合计不超过 4 个。
+    assert block_markers + 1 <= 4
+    assert params["messages"][0]["content"][-1]["cache_control"] == {"type": "ephemeral"}
+    assert params["messages"][3]["content"][-1]["cache_control"] == {"type": "ephemeral"}
+    assert params["messages"][4]["content"][-1]["cache_control"] == {"type": "ephemeral"}
+    assert "cache_control" not in params["messages"][2]["content"][-1]
+    # 断点只写在本次请求的副本上。
+    assert all("cache_control" not in block for message in history for block in message["content"])
+
+
+@pytest.mark.parametrize("configured, marked", [(None, True), (True, True), (False, False)])
+def test_prompt_cache_defaults_on_for_anthropic(configured, marked):
+    from app.models.anthropic_adapter import AnthropicAdapter
+
+    cfg = _config()
+    cfg.prompt_cache_enabled = configured
+    history = [
+        {"role": "user", "content": [{"type": "text", "text": "hi"}]},
+        {"role": "assistant", "content": [{"type": "text", "text": "hello"}]},
+        {"role": "user", "content": [{"type": "text", "text": "again"}]},
+    ]
+    with patch("anthropic.Anthropic") as sdk:
+        sdk.return_value.messages.stream.return_value = _sdk_stream([])[0]
+        AnthropicAdapter(cfg).create_message(history, system="stable")
+
+    params = sdk.return_value.messages.stream.call_args.kwargs
+    system_marked = (isinstance(params["system"], list)
+                     and "cache_control" in params["system"][0])
+    assert system_marked is marked
+    assert ("cache_control" in params["messages"][-1]["content"][-1]) is marked
+
+
+def test_prompt_cache_ttl_extends_only_stable_breakpoints():
+    from app.models.anthropic_adapter import AnthropicAdapter
+
+    cfg = _config()
+    cfg.prompt_cache_ttl = "1h"
+    history = [
+        {"role": "user", "content": [{"type": "text", "text": "first"}]},
+        {"role": "assistant", "content": [{"type": "text", "text": "reply"}]},
+        {"role": "user", "content": [{"type": "text", "text": "second"}]},
+    ]
+    with patch("anthropic.Anthropic") as sdk:
+        sdk.return_value.messages.stream.return_value = _sdk_stream([])[0]
+        AnthropicAdapter(cfg).create_message(history, system="stable")
+
+    params = sdk.return_value.messages.stream.call_args.kwargs
+    long = {"type": "ephemeral", "ttl": "1h"}
+    short = {"type": "ephemeral"}
+    assert params["system"][0]["cache_control"] == long
+    # 长 TTL 只能出现在短 TTL 之前：锚点用 1h，轮边界与移动断点保持 5m。
+    assert params["messages"][0]["content"][-1]["cache_control"] == long
+    assert params["messages"][1]["content"][-1]["cache_control"] == short
+    assert params["messages"][-1]["content"][-1]["cache_control"] == short
+
+
+def test_prefix_diagnostics_detect_append_rewrite_and_part_changes():
+    from app.models.anthropic_adapter import AnthropicAdapter
+    from app.models.request_audit import observe_model_requests
+
+    cfg = _config()
+    first = {"role": "user", "content": [{"type": "text", "text": "one"}]}
+    reply = {"role": "assistant", "content": [{"type": "text", "text": "reply"}]}
+    edited = {"role": "assistant", "content": [{"type": "text", "text": "edited"}]}
+    second = {"role": "user", "content": [{"type": "text", "text": "two"}]}
+    again = {"role": "assistant", "content": [{"type": "text", "text": "reply again"}]}
+    third = {"role": "user", "content": [{"type": "text", "text": "three"}]}
+    records: list[tuple[str, dict]] = []
+    with patch("anthropic.Anthropic") as sdk:
+        sdk.return_value.messages.stream.side_effect = [_sdk_stream([])[0] for _ in range(4)]
+        adapter = AnthropicAdapter(cfg)
+        with observe_model_requests(lambda kind, payload: records.append((kind, payload))):
+            adapter.create_message([first], system="stable")
+            adapter.create_message([first, reply, second], system="stable")
+            adapter.create_message([first, edited, second], system="stable")
+            adapter.create_message([first, edited, second, again, third], system="other")
+
+    finished = [payload for kind, payload in records if kind == "model.request.finished"]
+    assert "prefix_common_items" not in finished[0]  # 第一条没有可比前缀
+    assert finished[0]["prefix_rewritten"] is False
+    assert finished[1]["prefix_common_items"] == 1  # 纯追加：前一条是前缀
+    assert finished[1]["prefix_rewritten"] is False
+    assert finished[2]["prefix_common_items"] == 1  # 中间条目被改写
+    assert finished[2]["prefix_rewritten"] is True
+    assert finished[3]["prefix_rewritten"] is False  # 又回到纯追加
+    assert finished[3]["prefix_changed_parts"] == "system"
+    events = [payload for kind, payload in records if kind == "model.request.prefix_changed"]
+    assert {"rewrite_at_item": 1, "changed_parts": []} in events
+    assert {"rewrite_at_item": None, "changed_parts": ["system"]} in events
+
+
+def test_prefix_diagnostics_treat_block_append_as_append():
+    """相邻 user 消息会合并、消息可以追加 block；这些都不是前缀改写。"""
+    from app.models.anthropic_adapter import AnthropicAdapter
+    from app.models.request_audit import observe_model_requests
+
+    cfg = _config()
+    first = {"role": "user", "content": [{"type": "text", "text": "one"}]}
+    grown = {"role": "user", "content": [
+        {"type": "text", "text": "one"},
+        {"type": "text", "text": "two"},
+    ]}
+    records: list[tuple[str, dict]] = []
+    with patch("anthropic.Anthropic") as sdk:
+        sdk.return_value.messages.stream.side_effect = [_sdk_stream([])[0] for _ in range(3)]
+        adapter = AnthropicAdapter(cfg)
+        with observe_model_requests(lambda kind, payload: records.append((kind, payload))):
+            adapter.create_message([first], system="stable")
+            adapter.create_message([grown], system="stable")
+            # 两条相邻 user 消息会在归一化时合并，渲染结果与上一条相同。
+            adapter.create_message([first, {"role": "user", "content": [
+                {"type": "text", "text": "two"},
+            ]}], system="stable")
+
+    finished = [payload for kind, payload in records if kind == "model.request.finished"]
+    assert finished[1]["prefix_common_items"] == 1  # 只追加了第 2 个 block
+    assert finished[1]["prefix_rewritten"] is False
+    assert finished[2]["prefix_common_items"] == 2  # 合并后与上一请求逐块一致
+    assert finished[2]["prefix_rewritten"] is False
+
+
+def test_prefix_diagnostics_keep_business_cache_control_arguments():
+    """tool_use.input 里的同名业务参数必须参与比较，不能被当成协议标记剥掉。"""
+    from app.models.anthropic_adapter import AnthropicAdapter
+    from app.models.request_audit import observe_model_requests
+
+    cfg = _config()
+
+    def request_with(value: str) -> list[dict]:
+        return [
+            {"role": "user", "content": [{"type": "text", "text": "run"}]},
+            {"role": "assistant", "content": [{
+                "type": "tool_use", "id": "t1", "name": "x",
+                "input": {"cache_control": value},
+            }]},
+            {"role": "user", "content": [
+                {"type": "tool_result", "tool_use_id": "t1", "content": "ok"},
+            ]},
+        ]
+
+    records: list[tuple[str, dict]] = []
+    with patch("anthropic.Anthropic") as sdk:
+        sdk.return_value.messages.stream.side_effect = [_sdk_stream([])[0] for _ in range(2)]
+        adapter = AnthropicAdapter(cfg)
+        with observe_model_requests(lambda kind, payload: records.append((kind, payload))):
+            adapter.create_message(request_with("one"), system="stable")
+            adapter.create_message(request_with("two"), system="stable")
+
+    finished = [payload for kind, payload in records if kind == "model.request.finished"]
+    assert finished[1]["prefix_common_items"] == 1  # 前 1 个 block 相同，tool_use 变了
+    assert finished[1]["prefix_rewritten"] is True
+
+
+def test_prefix_diagnostics_detect_tool_input_key_order():
+    """缓存按渲染字节比对：tool_use.input 换序也是不同的前缀。"""
+    from app.models.anthropic_adapter import AnthropicAdapter
+    from app.models.request_audit import observe_model_requests
+
+    cfg = _config()
+
+    def request_with(input_value: dict) -> list[dict]:
+        return [
+            {"role": "user", "content": [{"type": "text", "text": "run"}]},
+            {"role": "assistant", "content": [{
+                "type": "tool_use", "id": "t1", "name": "x",
+                "input": input_value,
+            }]},
+            {"role": "user", "content": [
+                {"type": "tool_result", "tool_use_id": "t1", "content": "ok"},
+            ]},
+        ]
+
+    records: list[tuple[str, dict]] = []
+    with patch("anthropic.Anthropic") as sdk:
+        sdk.return_value.messages.stream.side_effect = [_sdk_stream([])[0] for _ in range(2)]
+        adapter = AnthropicAdapter(cfg)
+        with observe_model_requests(lambda kind, payload: records.append((kind, payload))):
+            adapter.create_message(request_with({"a": 1, "b": 2}), system="stable")
+            adapter.create_message(request_with({"b": 2, "a": 1}), system="stable")
+
+    finished = [payload for kind, payload in records if kind == "model.request.finished"]
+    assert finished[1]["prefix_common_items"] == 1  # 只到 tool_use 之前的 block
+    assert finished[1]["prefix_rewritten"] is True
+
+
 def test_fable_52_does_not_send_nondefault_temperature():
     from app.models.anthropic_adapter import AnthropicAdapter
     cfg = _config()

@@ -58,24 +58,6 @@ TOOL_CAPABILITIES = frozenset({
 # observe/network 需要按目标确认;其余会改变环境或执行代码,默认逐次审批。
 _APPROVAL_REQUIRED_RISKS = TOOL_RISKS - {"read"}
 
-# 只有对外发请求或会打开浏览器的工具按关键词收敛。本地能力(读写、执行、终端、
-# MCP)一律常驻:少暴露一个 shell 会让模型改用它唯一看得见的动作工具去开网页,
-# 代价远高于多暴露一个本地工具。
-_GATED_TOOL_NAMES = frozenset({"web_search", "web_fetch"})
-_IMAGE_HINTS = ("图片", "截图", "图像", "渲染", "界面", "image", "screenshot", "render", ".png", ".jpg", ".webp", ".gif")
-
-# 命中即暴露 web_search/web_fetch。刻意不含"文档""搜索""web"——它们在普通写码
-# 请求里太常见("搜索这个函数""看下文档""web server"),会把本地任务推上公网。
-_WEB_HINTS = (
-    "最新", "联网", "上网", "网上", "新闻", "官网", "查一下网上",
-    "latest", "news", "changelog", "release notes", "search online",
-)
-
-_BROWSER_HINTS = (
-    "打开网页", "浏览器", "点击网页", "网页截图", "登录网站", "访问网站",
-    "open webpage", "open website", "browser", "click webpage", "website login",
-)
-
 
 class ToolExecutionError(Exception):
     """executor 可抛出的预期工具错误,消息会原样回传给模型。"""
@@ -324,7 +306,8 @@ class ToolRegistry:
         # 用字典存储,key 是工具名,方便按名称 O(1) 查找
         self._tools: dict[str, ToolDescriptor] = {}
         self._audit_sink = audit_sink
-        # 本会话已被模型调用过的工具。动态暴露必须对它们单调:历史里已有 tool_use。
+        # 本会话已被模型调用过的工具。历史里已有它们的 tool_use，阶段选择时
+        # 必须保持可见。
         self._used_tools: set[str] = set()
         # 委派/预算管理器。registry 自身不关心它做什么，只是执行器、编排器和
         # 运行时都要按需取用；显式声明成成员后，上层不必再反复 getattr 探测
@@ -376,33 +359,17 @@ class ToolRegistry:
         mode: str = "direct",
         include: Iterable[str] | None = None,
     ) -> list[dict[str, Any]]:
-        """按任务文本选择工具集合，按需提供浏览器、联网和图像工具。
+        """返回会话级静态工具集。
 
-        mode 保留给调用方标注阶段，当前不再用它增删本地工具——任务文本无法可靠
-        预测模型中途需要什么(问"看下当前改动"也要 shell 跑 git diff)。
+        `task` / `mode` 仅为接口兼容保留：不再从任务文本增删工具。工具数组
+        渲染在缓存前缀最前面，按措辞收敛会让前缀每轮都可能变化；用户措辞
+        也无法可靠推断能力需求（"不要联网" 含 "联网"、"读取 https://…" 不含
+        任何关键词）。联网、浏览器、图像等能力的授权交给审批层：
+        ToolDescriptor.risk + ApprovalPolicy（见 approval.py），与 Claude Code /
+        Codex 的 "静态工具面 + 权限策略" 一致。
         """
-        text = (task or "").lower()
-        # 本地命令工具常驻，包括会话启动和后续输入。
-        selected = {
-            tool.name for tool in self._tools.values()
-            if tool.name not in _GATED_TOOL_NAMES
-            and tool.name != "view_image" and tool.target_type != "browser"
-        }
-        if any(word in text for word in _WEB_HINTS):
-            selected.update(_GATED_TOOL_NAMES)
-        if any(word in text for word in _BROWSER_HINTS):
-            selected.update(
-                tool.name for tool in self._tools.values()
-                if tool.target_type == "browser"
-            )
-        # 已经调用过的工具必须继续可见：历史里留着它的 tool_use，中途从 tools
-        # 数组消失会让后续每轮请求都带着模型无法解释的调用记录。
-        selected.update(self._used_tools)
-        if include is not None:
-            selected.update(include)
-        if any(word in text for word in _IMAGE_HINTS):
-            selected.add("view_image")
-        return self.schemas(include=selected)
+        # include 只能补上已注册工具，而静态集合已包含全部注册工具。
+        return self.schemas()
 
     def schemas_for_stage(
         self,

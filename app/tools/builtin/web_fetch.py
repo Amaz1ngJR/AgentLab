@@ -497,7 +497,8 @@ WEB_FETCH = Tool(
     scope="public_web",
     origin="builtin",
     audit_redactor=_web_fetch_audit_summary,
-    requires_approval=False,  # 只读 network 风险,不需审批
+    # network 风险默认走审批策略(ToolRegistry._APPROVAL_REQUIRED_RISKS)；
+    # 不在这里关闭审批，否则等于绕过用户的权限决定。
 )
 
 
