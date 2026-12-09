@@ -3106,9 +3106,8 @@ CLI 必须支持 `/session` 命令族，用于多 Agent 会话切换：
 CLI、TUI 和 Web UI 也必须提供上下文压缩的可见入口：
 
 ```text
-/context                         # 显示当前上下文预算、recent window、summary 状态
+/context                         # 显示当前上下文预算与压缩摘要状态
 /context compact                 # 手动触发当前 session 的上下文压缩
-/context summary                 # 查看当前生效的压缩摘要
 /context disable-auto-compact    # 禁用当前 session 的自动压缩
 ```
 

@@ -1,4 +1,6 @@
 """RuntimeService budget exhaustion through real sessions and SQLite."""
+import time
+from dataclasses import asdict
 from functools import wraps
 
 import pytest
@@ -7,11 +9,67 @@ from app.agent.profiles import AgentProfile
 from app.agent.runtime import AgentSession
 from app.agent.service import RuntimeService
 from app.agent.session_router import SessionRouter
-from app.agent.tasks import TaskStore
+from app.agent.subagent_runtime import SubagentSpec
+from app.agent.tasks import Task, TaskStore
+from app.config.loader import use_workspace_root
 from app.storage import Storage
 from app.tools.builtin.todo import make_todo_write_tool
 from app.tools.registry import Tool
 from tests.support.runtime import FakeRouter, _echo_tool, _registry_with, _resp_text, _resp_tool
+
+
+@pytest.mark.parametrize("explicit_resume", [True, False])
+@pytest.mark.parametrize("expired_by", ["deadline", "remaining_time"])
+def test_expired_resume_blocks_before_execution_and_allows_a_fresh_turn(
+    tmp_path, explicit_resume, expired_by,
+):
+    llm = FakeRouter([_resp_text("新一轮已开始")])
+    session = AgentSession(llm, _registry_with(_echo_tool()), delegation_policy="explicit")
+    session.enable_auto_execute()
+    session.task_store.add(Task("remaining", "检查剩余工作", status="in_progress"))
+    session.memory_context = "项目记忆"
+    budget = {"timeout_seconds": 14_400, "seconds_left": 100}
+    if expired_by == "deadline":
+        budget["deadline_at"] = time.time() - 1
+    else:
+        budget["seconds_left"] = 0
+    record = {
+        "child_run_id": "old-child",
+        "parent_run_id": "old-run",
+        "parent_started_at": time.time() - 86_400,
+        "parent_workspace": str(tmp_path),
+        "delegation_allowed": True,
+        "status": "succeeded",
+        "delivery_status": "none",
+        "spec": asdict(SubagentSpec("old-child", "读取文件", read_only=True)),
+        "budget": budget,
+    }
+    session.child_records = [record]
+    storage = Storage(tmp_path / "db")
+    router = SessionRouter(
+        storage, lambda profile, sid: session,
+        {"default": AgentProfile("default", "Default", "fake")},
+    )
+    service = RuntimeService(router)
+    events = []
+    service.subscribe_protocol(events.append)
+    try:
+        with use_workspace_root(tmp_path):
+            router.new("default")
+            answer = service.send_message("继续", resume=explicit_resume, run_id="expired")
+            assert "原运行的时间预算已过期" in answer
+            assert session.task_store.get("remaining").status == "in_progress"
+            assert session.child_records == [record]
+            assert session.messages == []
+            assert llm.calls == []
+            assert storage.get_runtime_turn("expired")["status"] == "blocked"
+            assert events[-1].kind == "turn.blocked"
+            assert events[-1].payload["reason"] == answer
+            assert service.send_message("检查剩余工作", run_id="fresh") == "新一轮已开始"
+            assert len(llm.calls) == 1
+    finally:
+        service.close()
+        storage.close()
 
 
 def test_direct_budget_exhaustion_is_visible_persisted_and_resumable(tmp_path):

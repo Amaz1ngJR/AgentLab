@@ -53,6 +53,7 @@ RUN_FAILED = "run_failed"
 PROVIDER_RETRY = "provider_retry"
 
 # 上下文预算与压缩(§7.3)
+CONTEXT_PLAN = "context_plan"
 CONTEXT_BUDGET_WARNING = "context_budget_warning"
 CONTEXT_COMPACTION_PROGRESS = "context_compaction_progress"
 CONTEXT_COMPACTION_STARTED = "context_compaction_started"

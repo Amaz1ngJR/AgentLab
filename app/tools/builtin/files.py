@@ -30,6 +30,7 @@ from pathlib import Path
 
 from app.config.loader import workspace_root
 from app.agent.context_budget import estimate_tokens
+from app.agent.recovery_git import check_recovery_file_change
 from app.tools.output_budget import TOOL_OUTPUT_MAX_CHARS, TOOL_OUTPUT_MAX_TOKENS, TOOL_PAGE_MAX_TOKENS, fit_prefix
 from app.tools.registry import Tool, ToolExecutionError, is_approval_granted
 
@@ -171,7 +172,8 @@ def atomic_write_text(path: Path, text: str, *, permissions: int | None = None) 
             fh.write(text)
             fh.flush()
             os.fsync(fh.fileno())
-        os.replace(tmp, path)
+        with check_recovery_file_change(path, tmp):
+            os.replace(tmp, path)
     except BaseException:
         try:
             tmp.unlink()

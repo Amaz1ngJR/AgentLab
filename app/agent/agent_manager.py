@@ -30,6 +30,13 @@ MANAGEMENT_TOOLS = frozenset({"spawn_agent", "resume_agent", "wait_agent", "send
 # budget and by task_rounds/tool_limit.
 CHILD_DEFAULT_MAX_STEPS = 24
 CHILD_DEFAULT_MAX_TOOL_CALLS = 32
+# Long-run / auto-execute parents already carry an expanded aggregate budget.
+# Their children should get a fair share of it instead of the small interactive
+# defaults; Claude Code / Codex put no fixed turn budget on subagents and bound
+# them by context, wall clock and user interruption. These ceilings keep a
+# single child finite while allowing a review to finish.
+CHILD_LONG_RUN_MAX_STEPS = 200
+CHILD_LONG_RUN_MAX_TOOL_CALLS = 400
 
 
 def scope_covers(covering, covered) -> bool:
@@ -243,9 +250,13 @@ class AgentManager:
             if len(self.children) >= self.max_agents or sum(not c.done.is_set() for c in self.children.values()) >= self.max_parallel:
                 raise ToolExecutionError("busy: child capacity exhausted; wait before spawning")
             if max_steps is None:
-                max_steps = min(CHILD_DEFAULT_MAX_STEPS, self.child_budget()[0])
+                ceiling = (CHILD_LONG_RUN_MAX_STEPS if (self.long_run or self.auto_execute_active)
+                           else CHILD_DEFAULT_MAX_STEPS)
+                max_steps = min(ceiling, self.child_budget()[0])
             if max_tool_calls is None:
-                max_tool_calls = min(CHILD_DEFAULT_MAX_TOOL_CALLS, self.child_budget()[1])
+                ceiling = (CHILD_LONG_RUN_MAX_TOOL_CALLS if (self.long_run or self.auto_execute_active)
+                           else CHILD_DEFAULT_MAX_TOOL_CALLS)
+                max_tool_calls = min(ceiling, self.child_budget()[1])
             if timeout_seconds is None:
                 timeout_seconds = self.timeout
             if min(self.rounds_left, self.tools_left) <= 0:
@@ -401,7 +412,9 @@ class AgentManager:
                     child.result = result
                     result.metrics["submitted_to_finish_seconds"] = max(0, time.time() - child.started)
                     if not child.closed and not self._closed:
-                        if result.status == "succeeded":
+                        if result.status in {"succeeded", "budget_exhausted"}:
+                            # A budget-truncated readonly child is resumable from its
+                            # checkpoint, like Claude Code's max-turns result.
                             child.retained_messages = factory.retained_messages
                             child.retained_system = factory.retained_system
                             child.retained_llm = child_llm if factory.retained_messages is not None else None
@@ -451,6 +464,8 @@ class AgentManager:
             try:
                 self._emit(RunEvent("subagent_started", payload={
                     "subagent_id": sid, "parent_run_id": self.run_id, "role": role,
+                    "task_preview": redact_value(instruction).strip().split("\n", 1)[0][:160],
+                    "started_at": child.started,
                     "context_diagnostics": dict(diagnostics),
                     "available_tools": sorted(selected - ({"shell"} if scopes else set())),
                     "execution_status": "running", "delivery_status": "none" if read_only else "pending_review",
@@ -458,6 +473,13 @@ class AgentManager:
             except Exception:
                 pass  # Observers cannot make an already-started child appear unstarted.
             return self.snapshot(sid)
+
+    @staticmethod
+    def checkpoint_seconds_left(budget: dict) -> float:
+        seconds = budget.get("seconds_left", float("inf"))
+        if "deadline_at" in budget:
+            seconds = min(seconds, max(0, budget["deadline_at"] - time.time()))
+        return seconds
 
     def restore_results(self, records: list[dict], *, messages: list[dict] | None = None,
                         restore_budget: bool = True):
@@ -504,10 +526,7 @@ class AgentManager:
             else:
                 self.tools_left = min(self.tools_left, budget.get("tool_calls_left", self.tools_left))
             self.timeout = min(self.timeout, budget.get("timeout_seconds", self.timeout))
-            seconds = budget.get("seconds_left", max(0, self.deadline - time.monotonic()))
-            if "deadline_at" in budget:
-                seconds = min(seconds, max(0, budget["deadline_at"] - time.time()))
-            self.deadline = min(self.deadline, time.monotonic() + seconds)
+            self.deadline = min(self.deadline, time.monotonic() + self.checkpoint_seconds_left(budget))
         for record in records:
             raw = record.get("spec")
             if not isinstance(raw, dict) or record.get("parent_workspace") != str(self.workspace):
@@ -726,7 +745,8 @@ class AgentManager:
             child = self._get(sid)
             if (child.closed or sid in self._restored or not child.done.is_set()
                     or not child.spec.read_only or child.continuation_id
-                    or child.result is None or child.result.status not in {"succeeded", "failed"}
+                    or child.result is None
+                    or child.result.status not in {"succeeded", "failed", "budget_exhausted"}
                     or child.retained_messages is None or child.retained_llm is None):
                 raise ToolExecutionError("session cannot resume; use the latest completed readonly result or create a new task")
             return self.spawn(
@@ -1078,7 +1098,9 @@ class AgentManager:
             Tool("spawn_agent", "启动独立子任务并返回 ID。默认共享父工作区，也可使用 workspace_mode=worktree。"
                  "同模块已有子任务运行时用 send_input 补充证据；已结束的只读任务可用 resume_agent 继续。"
                  "只读角色仅有文件工具。executor 必须声明不重叠的 file_scope，范围内编辑由子级完成，命令检查由父级通过 integrate_agent 验证。"
-                 f"省略预算时默认最多 {CHILD_DEFAULT_MAX_STEPS} 次模型请求、{CHILD_DEFAULT_MAX_TOOL_CALLS} 次工具调用，仍受父级剩余预算限制。"
+                 f"省略预算时交互模式默认最多 {CHILD_DEFAULT_MAX_STEPS} 次模型请求、{CHILD_DEFAULT_MAX_TOOL_CALLS} 次工具调用；"
+                 f"长任务/自动执行模式按父级剩余预算分配（上限 {CHILD_LONG_RUN_MAX_STEPS} 次模型请求、{CHILD_LONG_RUN_MAX_TOOL_CALLS} 次工具调用）。"
+                 "预算耗尽的只读子任务会保留检查点，可用 resume_agent 追加预算继续。"
                  "共享模式改动立即可见；worktree 模式验证批准后应用补丁。",
                  schema({"instruction": string, "role": {"enum": ["research", "reviewer", "verifier", "executor"]},
                          "file_scope": {"type": "array", "items": string},
@@ -1099,7 +1121,9 @@ class AgentManager:
                          "timeout": {"type": "number", "minimum": 0, "maximum": 30},
                          "output_offset": {"type": "integer", "minimum": 0},
                          "output_limit": {"type": "integer", "minimum": 1, "maximum": 4000}}, ["ids"]), wrap(self.wait)),
-            Tool("resume_agent", "继续本次父运行内最新可续用的只读子会话，返回新的 child_run_id 和独立结果；失败轮可从上一成功检查点显式重试；消耗剩余总预算，不重放旧用量。",
+            Tool("resume_agent", "继续本次父运行内最新可续用的只读子会话，返回新的 child_run_id 和独立结果；"
+                 "succeeded 或预算耗尽(budget_exhausted)的子会话都可继续，可用 max_steps/max_tool_calls 追加预算；"
+                 "失败轮可从上一成功检查点显式重试；消耗剩余总预算，不重放旧用量。",
                  schema({"sid": string, "instruction": string,
                          "max_steps": {"type": "integer", "minimum": 1, "maximum": self.task_rounds},
                          "max_tool_calls": {"type": "integer", "minimum": 1, "maximum": self.tool_limit}}, ["sid", "instruction"]), wrap(self.resume)),

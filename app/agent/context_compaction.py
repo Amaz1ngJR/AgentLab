@@ -490,7 +490,8 @@ class ContextCompressor:
             raise
         except Exception as exc:  # 模型异常:进入本地兜底,不让手动 compact 失效
             if min_savings or not self._allow_local_fallback:
-                return CompactionResult(False, reason=f"压缩模型调用失败: {exc}")
+                return CompactionResult(False, reason=f"压缩模型调用失败: {exc}",
+                                        code=type(exc).__name__)
             # 保留诊断原因供 ContextManager/UI 展示，但继续构造本地摘要。
             obj = _fallback_summary(old)
             fallback_reason = f"local_fallback:{type(exc).__name__}"

@@ -27,6 +27,42 @@ WARN_RATIO = 0.80
 COMPACT_RATIO = 0.92
 MAX_RECENT_MESSAGES_TOKENS = 32_768
 
+@dataclass(frozen=True)
+class RequestBudgetDecision:
+    """单笔请求的预算结论。
+
+    status: ok / blocked / exhausted
+    phase:  blocked 时区分 before_send / no_side_effect
+    """
+    status: str
+    estimated: int = 0
+    phase: str = ""
+
+    @property
+    def blocked(self) -> bool:
+        return self.status == "blocked"
+
+    @property
+    def exhausted(self) -> bool:
+        return self.status == "exhausted"
+
+
+def ensure_request_budget(
+    estimated: int,
+    *,
+    requests_sent: bool,
+    side_effects: bool,
+    budget: int,
+) -> RequestBudgetDecision:
+    """Check an isolated request against the model input budget."""
+    if estimated <= budget:
+        return RequestBudgetDecision("ok", estimated)
+    if side_effects:
+        return RequestBudgetDecision("exhausted", estimated)
+    phase = "no_side_effect" if requests_sent else "before_send"
+    return RequestBudgetDecision("blocked", estimated, phase)
+
+
 
 # ── token 估算 ────────────────────────────────────────────────────────────────
 

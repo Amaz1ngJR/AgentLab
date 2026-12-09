@@ -210,7 +210,9 @@ python -m pytest tests/unit/test_chatgpt_oauth.py tests/unit/test_provider_retry
 
 ## 压缩超时
 
-OAuth 原生压缩使用当前 HTTPS 客户端超时（验证性提前压缩有独立短超时），并支持取消。
+普通 Direct 回合沿用该会话的有效历史，达到上下文预算时检查压缩。
+空闲时长和缓存未命中只用于诊断。需要同仓库的独立上下文时，可用 `/session new`。
+OAuth 原生压缩使用当前 HTTPS 客户端超时，并支持取消。
 其他提供方的摘要压缩默认按输入量、分片和合并调用数分配 600–1800 秒整体时间预算；
 成功后立即结束，
 进度或重试不会无限续期。可用 `AGENTLAB_COMPACTION_TIMEOUT_SECONDS=1800` 显式覆盖。
@@ -247,4 +249,4 @@ OAuth 注册和公开 Responses API 端点不变。
 Codex OAuth 默认按当前模型窗口的 90% 检查自动压缩，并受 AgentLab 的安全预算约束。
 近期前缀命中良好时允许在安全范围内小幅延期。可用 `LLM_AUTO_COMPACT_TOKEN_LIMIT`
 覆盖阈值，设为 `0` 时仅使用通用窗口保护。后续请求和会话恢复使用压缩后的窗口，
-其中 OAuth 原生加密项仅在兼容的 OAuth 路线回放，不可通过 `/context summary` 查看正文。
+其中 OAuth 原生加密项仅在兼容的 OAuth 路线回放，CLI 不展示其正文。

@@ -137,6 +137,21 @@ def _program_name(token: str) -> str:
     return name
 
 
+def is_read_only_command(command: str) -> bool:
+    """Recognize shell reads only when every segment is a known read."""
+    commands = _tokenize_linear_script(command)
+    if not commands or any(_contains_advanced_syntax(segment) for segment in commands):
+        return False
+    return all(
+        (_program_name(segment[0]) in {"cat", "head", "ls", "pwd", "tail", "wc"}
+         or (_program_name(segment[0]) == "git" and len(segment) > 1
+             and segment[1] in _GIT_READ_SUBCOMMANDS | {"ls-files"}
+             and not any(arg in _DANGEROUS_GIT_FLAGS or arg.startswith("--output")
+                         for arg in segment[2:])))
+        for segment in commands
+    )
+
+
 def _outside_workspace_argument(
     command: tuple[str, ...],
     *,

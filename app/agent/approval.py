@@ -172,7 +172,7 @@ class InteractivePolicy:
     # workspace 内 shell 可在用户明确选择后按受限命令前缀记住到当前 session。
     _NON_PERSISTENT_ACTIONS = {
         "shell", "bash", "terminal_open", "terminal_send", "exec_command", "write_stdin",
-        "clear_session_images", "integrate_agent", "request_confirmation",
+        "clear_session_images", "integrate_agent", "request_confirmation", "recovery_stage_index",
     }
     _NON_PERSISTENT_RISKS = {
         "browser_control",
@@ -407,6 +407,9 @@ class InteractivePolicy:
         # action 可能是 shell_outside_workspace 等审批动作名；参数展示必须使用
         # 实际工具名，否则会落入默认的 100 字符摘要分支而截断命令。
         display_tool_name = tool.name if tool is not None else tool_name
+        if action == "recovery_stage_index":
+            header_lines.append("恢复操作：仅更新此命令批准范围内的 Git 暂存区条目。")
+            header_lines.append("暂存路径: " + ", ".join(tool_input["paths"]))
         formatted_args = self._format_tool_args(display_tool_name, tool_input)
         header_lines.extend(formatted_args)
         if tool is not None:

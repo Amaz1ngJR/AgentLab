@@ -34,6 +34,29 @@ def bounded_result(text: str, limit: int) -> str:
     return text[:head] + marker + (text[-tail:] if tail else "")
 
 
+def _last_assistant_text(messages: list[dict]) -> str:
+    """Extract the most recent assistant text so a truncated child keeps findings.
+
+    Claude Code returns the partial transcript when a subagent hits maxTurns;
+    raising out of the model call must not turn partial work into an error-only
+    result.
+    """
+    for item in reversed(messages):
+        if item.get("role") != "assistant":
+            continue
+        content = item.get("content")
+        if isinstance(content, str) and content.strip():
+            return content.strip()
+        if isinstance(content, list):
+            text = "\n".join(
+                block.get("text", "") for block in content
+                if isinstance(block, dict) and block.get("type") == "text"
+            ).strip()
+            if text:
+                return text
+    return ""
+
+
 class RestrictedToolRegistry(ToolRegistry):
     """执行前再次限制工具、调用次数和写入路径，不依赖模型遵守提示。"""
 
@@ -386,7 +409,10 @@ class SubagentRuntimeFactory:
         except (Cancelled, KeyboardInterrupt) as exc:
             child.last_run_status = "cancelled"
             child.last_run_error = str(exc) or "子运行已取消"
-            output = child.last_run_error
+            # Keep partial findings: a budget-truncated child is resumable and
+            # the parent should receive what it already established.
+            partial = _last_assistant_text(getattr(child, "messages", []))
+            output = f"{partial}\n\n{child.last_run_error}" if partial else child.last_run_error
         except Exception as exc:
             child.last_run_status = "failed"
             child.last_run_error = f"{type(exc).__name__}: {exc}"
@@ -401,8 +427,9 @@ class SubagentRuntimeFactory:
             status = "timed_out"
         elif "budget_exhausted" in child.last_run_error:
             status = "budget_exhausted"
-        if status == "succeeded" and spec.read_only:
-            # Bound resident sessions without silently reducing a real continuation to a summary.
+        if status in {"succeeded", "budget_exhausted"} and spec.read_only:
+            # Keep the checkpoint for both a clean finish and a truncated one so
+            # the parent can resume instead of losing the partial work.
             if len(json.dumps(child.messages, ensure_ascii=False)) <= 200_000:
                 self.retained_messages = copy.deepcopy(child.messages)
                 self.retained_system = child._system

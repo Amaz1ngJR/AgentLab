@@ -27,6 +27,7 @@ import platform
 import re
 import subprocess
 
+from app.agent.recovery_git import shell_invocation
 from app.agent.terminal_execution import record_shell_exit
 from app.tools.builtin.files import (
     WorkspacePathError,
@@ -96,16 +97,28 @@ def _run_shell(args: dict) -> str:
         raise ToolExecutionError(f"working directory not found: {cwd}")
     if not cwd.is_dir():
         raise ToolExecutionError(f"not a working directory: {cwd}")
-    try:
-        argv = sandbox_command(_build_argv(command), cwd=cwd)
-    except ProcessSandboxError as exc:
-        raise ToolExecutionError(str(exc)) from exc
-
+    invocation = shell_invocation.get()
+    argv = _build_argv(command)
     cancel = current_cancel_token()
     try:
-        completed = run_process(argv, cwd=str(cwd), timeout=timeout, cancel=cancel)
-        stdout, stderr, returncode = completed.stdout, completed.stderr, completed.returncode
+        if invocation is None:
+            argv = sandbox_command(argv, cwd=cwd)
+            completed = run_process(argv, cwd=str(cwd), timeout=timeout, cancel=cancel)
+            stdout, stderr = completed.stdout, completed.stderr
+        else:
+            scope, prepared = invocation
+            if cwd != scope.cwd:
+                raise ToolExecutionError("recovery command working directory changed")
+            if isinstance(prepared, ToolExecutionError):
+                raise prepared
+            completed = prepared.publish(cancel)
+            windows = platform.system() == "Windows"
+            stdout = decode_process_output(completed.stdout, windows=windows)
+            stderr = decode_process_output(completed.stderr, windows=windows)
+        returncode = completed.returncode
         record_shell_exit(returncode)
+    except ProcessSandboxError as exc:
+        raise ToolExecutionError(str(exc)) from exc
     except subprocess.TimeoutExpired as exc:
         details = []
         windows = platform.system() == "Windows"

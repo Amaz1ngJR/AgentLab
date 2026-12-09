@@ -146,6 +146,30 @@ def test_metrics_preserve_cache_and_unknown_latency():
     assert summary["quality"] == "manual_review_required"
 
 
+def test_child_token_progress_reconciles_each_request(monkeypatch):
+    from app.agent import subagent_runtime
+    from tests.support.delegation import response
+
+    clock = [0.0]
+    monkeypatch.setattr(subagent_runtime.time, "monotonic", lambda: clock[0])
+    seen = []
+
+    class Source:
+        def create_message(self, messages, *, on_progress, **kwargs):
+            clock[0] += 0.5
+            on_progress({"output_tokens": 8})
+            result = response("done")
+            result.usage["output_tokens"] = 10
+            return result
+
+    model = _BoundedModel(Source(), 2, on_progress=seen.append)
+    model.create_message([])
+    model.create_message([])
+
+    assert seen == [0, 8, 10, 10, 18, 20]
+    assert model.usage["output_tokens"] == 20
+
+
 @pytest.mark.parametrize("status,detail,falls_back", [
     (400, "unsupported parameter: prompt_cache_key", True),
     (400, "unknown parameter: temperature", False),

@@ -1045,6 +1045,7 @@ def test_delegation_brief_reaches_first_request_without_extra_round(tmp_path, co
         assert record["context_diagnostics"]["mode"] == "brief"
         started = next(e for e in events if e.kind == "subagent_started")
         assert started.payload["context_diagnostics"] == record["context_diagnostics"]
+        assert started.payload["task_preview"] == "目标：检查重试"
     finally:
         m.finish()
 

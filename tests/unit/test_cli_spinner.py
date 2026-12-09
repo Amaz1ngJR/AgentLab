@@ -3,7 +3,8 @@ import io
 import re
 
 from app.agent.tasks import COMPLETED, IN_PROGRESS, PENDING, Task, TaskStore
-from app.cli import _Spinner, _count_visual_lines, _display_width, _format_task_lines, _strip_ansi
+from app.cli import _Spinner, _format_task_lines, _strip_ansi, _wrapped_line_rows
+from app.util.text import display_width as _display_width
 
 
 def test_display_width_ascii():
@@ -34,51 +35,18 @@ def test_display_width_mixed():
     assert _display_width("hi 你好") == 7   # 2 + 1 + 4
 
 
-def test_count_lines_empty():
-    assert _count_visual_lines("", 80) == 0
+def test_wrapped_line_rows():
+    assert _wrapped_line_rows("", 4) == 1
+    assert _wrapped_line_rows("abcd", 4) == 1
+    assert _wrapped_line_rows("abcde", 4) == 2
+    assert _wrapped_line_rows("你好", 4) == 1
+    assert _wrapped_line_rows("你好a", 4) == 2
 
 
-def test_count_lines_single_short():
-    assert _count_visual_lines("hello", 80) == 1
-
-
-def test_count_lines_multiple_explicit():
-    assert _count_visual_lines("a\nb\nc", 80) == 3
-
-
-def test_count_lines_trailing_newline():
-    # rstrip("\n") 后变 "abc\ndef"，2 行
-    assert _count_visual_lines("abc\ndef\n", 80) == 2
-
-
-def test_count_lines_soft_wrap_ascii():
-    # 100 字符在 80 列宽下占 2 行
-    text = "a" * 100
-    assert _count_visual_lines(text, 80) == 2
-
-
-def test_count_lines_soft_wrap_chinese():
-    # 50 个中文 = 100 显示宽度，80 列下占 2 行
-    text = "你" * 50
-    assert _count_visual_lines(text, 80) == 2
-
-
-def test_count_lines_long_paragraph():
-    # 模拟实际场景：长文本在窄终端下软换行
-    text = "你" * 200  # 200 中文 = 400 显示宽度
-    # 80 列下应该占 5 行
-    assert _count_visual_lines(text, 80) == 5
-    # 40 列下应该占 10 行
-    assert _count_visual_lines(text, 40) == 10
-
-
-def test_count_lines_mixed_explicit_and_soft():
-    # 第一行 100 ASCII (80 列下占 2 行) + 第二行 5 字 = 1 行 + 第三行空 = 1 行
-    text = "a" * 100 + "\nhello\n"
-    # rstrip("\n") = "aaa...\nhello"
-    # 第一行 ceil(100/80) = 2
-    # 第二行 ceil(5/80) = 1
-    assert _count_visual_lines(text, 80) == 3
+def test_wrapped_line_rows_moves_wide_char_to_next_row():
+    # 每行 4 列：abc / 你x / 你，而非按总宽度 8 算出的两行。
+    assert _wrapped_line_rows("abc你x你", 4) == 3
+    assert _wrapped_line_rows("abc\033[2m你x你\033[0m", 4) == 3
 
 
 # ── 任务面板渲染 ──────────────────────────────────────────────────────────────

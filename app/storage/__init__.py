@@ -123,6 +123,35 @@ CREATE TABLE IF NOT EXISTS context_summaries (
     created_at    TEXT NOT NULL
 );
 
+CREATE TABLE IF NOT EXISTS turn_recoveries (
+    id            INTEGER PRIMARY KEY AUTOINCREMENT,
+    session_id    TEXT NOT NULL,
+    scope         TEXT NOT NULL DEFAULT '',
+    task_text     TEXT NOT NULL DEFAULT '',
+    completed_steps TEXT NOT NULL DEFAULT '[]',
+    remaining_steps TEXT NOT NULL DEFAULT '[]',
+    task_plan TEXT,
+    workspace_fingerprint TEXT NOT NULL DEFAULT '{}',
+    pause_reason  TEXT NOT NULL DEFAULT '',
+    status        TEXT NOT NULL DEFAULT 'suspended',
+    created_at    TEXT NOT NULL,
+    FOREIGN KEY (session_id) REFERENCES sessions(id) ON DELETE CASCADE
+);
+
+CREATE TABLE IF NOT EXISTS turn_context_plans (
+    id            INTEGER PRIMARY KEY AUTOINCREMENT,
+    session_id    TEXT NOT NULL,
+    scope         TEXT NOT NULL DEFAULT '',
+    reason        TEXT NOT NULL DEFAULT '',
+    source_items  INTEGER NOT NULL DEFAULT 0,
+    planned_items INTEGER NOT NULL DEFAULT 0,
+    estimated_input_tokens INTEGER NOT NULL DEFAULT 0,
+    projection    TEXT NOT NULL DEFAULT 'none',
+    prefix_hash   TEXT NOT NULL DEFAULT '',
+    created_at    TEXT NOT NULL,
+    FOREIGN KEY (session_id) REFERENCES sessions(id) ON DELETE CASCADE
+);
+
 CREATE TABLE IF NOT EXISTS runtime_turns (
     turn_id       TEXT PRIMARY KEY,
     thread_id     TEXT NOT NULL,
@@ -174,6 +203,8 @@ CREATE TABLE IF NOT EXISTS runtime_sequences (
 CREATE INDEX IF NOT EXISTS idx_runtime_turns_thread ON runtime_turns(thread_id, started_at);
 CREATE INDEX IF NOT EXISTS idx_runtime_items_turn ON runtime_items(turn_id, sequence);
 CREATE INDEX IF NOT EXISTS idx_runtime_events_thread_seq ON runtime_events(thread_id, sequence);
+CREATE INDEX IF NOT EXISTS idx_turn_recoveries_session ON turn_recoveries(session_id, id);
+CREATE INDEX IF NOT EXISTS idx_turn_context_plans_session ON turn_context_plans(session_id, id);
 CREATE INDEX IF NOT EXISTS idx_memories_workspace_agent
     ON memories(workspace, agent_id, scope, updated_at);
 """
@@ -251,6 +282,9 @@ class Storage:
         columns = {row["name"] for row in self._con.execute("PRAGMA table_info(runtime_turns)")}
         if "usage_details_json" not in columns:
             self._con.execute("ALTER TABLE runtime_turns ADD COLUMN usage_details_json TEXT NOT NULL DEFAULT '{}'")
+        columns = {row["name"] for row in self._con.execute("PRAGMA table_info(turn_recoveries)")}
+        if "task_plan" not in columns:
+            self._con.execute("ALTER TABLE turn_recoveries ADD COLUMN task_plan TEXT")
         self._con.execute("""CREATE TABLE IF NOT EXISTS child_runs (
             session_id TEXT NOT NULL, child_run_id TEXT NOT NULL, record TEXT NOT NULL,
             PRIMARY KEY(session_id, child_run_id),
@@ -464,6 +498,115 @@ class Storage:
             (session_id,),
         ).fetchone()
         return int(row["c"]) if row else 0
+
+    # ── turn recoveries ──────────────────────────────────────────────────────
+
+    def save_turn_recovery(self, record: dict[str, Any]) -> int:
+        """保存隔离轮暂停时的恢复记录；返回自增 id。"""
+        with self._tx() as con:
+            cur = con.execute(
+                "INSERT INTO turn_recoveries"
+                " (session_id,scope,task_text,completed_steps,remaining_steps,task_plan,"
+                "  workspace_fingerprint,pause_reason,status,created_at)"
+                " VALUES (?,?,?,?,?,?,?,?,?,?)",
+                (
+                    record.get("session_id", ""),
+                    record.get("scope", ""),
+                    redact(str(record.get("task_text", ""))),
+                    json.dumps(record.get("completed_steps", []), ensure_ascii=False),
+                    json.dumps(record.get("remaining_steps", []), ensure_ascii=False),
+                    (json.dumps(record["task_plan"], ensure_ascii=False)
+                     if record.get("task_plan") is not None else None),
+                    json.dumps(record.get("workspace_fingerprint", {})),
+                    record.get("pause_reason", ""),
+                    record.get("status", "suspended"),
+                    _now(),
+                ),
+            )
+            return int(cur.lastrowid)
+
+    def load_turn_recoveries(self, session_id: str) -> list[dict[str, Any]]:
+        rows = self._con.execute(
+            "SELECT * FROM turn_recoveries WHERE session_id=? ORDER BY id",
+            (session_id,),
+        ).fetchall()
+        result: list[dict[str, Any]] = []
+        for row in rows:
+            item = dict(row)
+            item["recovery_id"] = item.pop("id")
+            for key, empty in (("completed_steps", []), ("remaining_steps", []), ("task_plan", None),
+                               ("workspace_fingerprint", {})):
+                try:
+                    raw = item.get(key)
+                    item[key] = json.loads(raw) if raw is not None else empty
+                    if empty is None and not isinstance(item[key], list):
+                        item[key] = None
+                except (json.JSONDecodeError, TypeError):
+                    item[key] = empty
+            result.append(item)
+        return result
+
+    def mark_turn_recovery(self, recovery_id: int, status: str) -> None:
+        with self._tx() as con:
+            con.execute("UPDATE turn_recoveries SET status=? WHERE id=?", (status, recovery_id))
+
+    def checkpoint_turn_recovery(self, recovery_id: int, checkpoint: dict[str, Any]) -> None:
+        with self._tx() as con:
+            cur = con.execute(
+                "UPDATE turn_recoveries SET completed_steps=?, workspace_fingerprint=?, "
+                "remaining_steps=COALESCE(?, remaining_steps), task_plan=COALESCE(?, task_plan) "
+                "WHERE id=? AND status='suspended'",
+                (
+                    json.dumps(checkpoint["completed_steps"], ensure_ascii=False),
+                    json.dumps(checkpoint["workspace_fingerprint"]),
+                    (json.dumps(checkpoint["remaining_steps"], ensure_ascii=False)
+                     if "remaining_steps" in checkpoint else None),
+                    (json.dumps(checkpoint["task_plan"], ensure_ascii=False)
+                     if checkpoint.get("task_plan") is not None else None),
+                    recovery_id,
+                ),
+            )
+            if cur.rowcount != 1:
+                raise RuntimeError("turn recovery is no longer suspended")
+
+    # ── turn context plans(发送前的本地计划审计)──────────────────────────────
+
+    def save_turn_context_plan(self, record: dict[str, Any]) -> int:
+        """保存一次出站请求的本地 context_plan；返回自增 id。"""
+        with self._tx() as con:
+            cur = con.execute(
+                "INSERT INTO turn_context_plans"
+                " (session_id,scope,reason,source_items,planned_items,"
+                "  estimated_input_tokens,projection,prefix_hash,created_at)"
+                " VALUES (?,?,?,?,?,?,?,?,?)",
+                (
+                    record.get("session_id", ""),
+                    record.get("scope", ""),
+                    record.get("reason", ""),
+                    int(record.get("source_items", 0) or 0),
+                    int(record.get("planned_items", 0) or 0),
+                    int(record.get("estimated_input_tokens", 0) or 0),
+                    record.get("projection", "none"),
+                    record.get("prefix_hash", ""),
+                    _now(),
+                ),
+            )
+            return int(cur.lastrowid)
+
+    def load_turn_context_plans(
+        self, session_id: str, limit: int = 50,
+    ) -> list[dict[str, Any]]:
+        rows = self._con.execute(
+            "SELECT * FROM turn_context_plans WHERE session_id=? ORDER BY id DESC LIMIT ?",
+            (session_id, limit),
+        ).fetchall()
+        result: list[dict[str, Any]] = []
+        for row in rows:
+            item = dict(row)
+            item["plan_id"] = item.pop("id")
+            result.append(item)
+        result.reverse()
+        return result
 
     # ── memories ─────────────────────────────────────────────────────────────
 
@@ -926,9 +1069,9 @@ class Storage:
 
     def list_request_stats(self, thread_id: str, limit: int = 15) -> list[dict]:
         fields = (
-            "provider", "actual_model", "status", "transport", "error_code",
+            "provider", "actual_model", "status", "transport", "error_code", "purpose", "elapsed_ms",
             "profile_name", "gateway_id", "prompt_cache_key_sent", "prompt_cache_key_sha256",
-            "input_tokens", "cached_tokens", "output_tokens", "fixed_prefix_sha256",
+            "input_tokens", "cached_tokens", "cache_creation_input_tokens", "output_tokens", "fixed_prefix_sha256",
             "fixed_prefix_parts_sha256",
             "common_input_prefix_items", "input_items", "sent_input_items", "full_context_reason",
         )

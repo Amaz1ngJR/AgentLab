@@ -37,6 +37,32 @@ def test_build_argv_windows(monkeypatch):
     assert argv[3] == "Get-ChildItem"
 
 
+@pytest.mark.parametrize("mode", ["approval-only", "workspace", "read-only"])
+def test_windows_recovery_uses_the_scoped_index_operation(monkeypatch, tmp_path, mode):
+    from app.agent.recovery_git import RecoveryScope, use_recovery_shell
+    from app.config.loader import use_workspace_root
+
+    monkeypatch.setattr("platform.system", lambda: "Windows")
+    monkeypatch.setenv("AGENTLAB_PROCESS_SANDBOX", mode)
+    subprocess.run(["git", "init", "-q"], cwd=tmp_path, check=True)
+    (tmp_path / "a b.txt").write_bytes(b"new content\n")
+    sandbox = MagicMock()
+    monkeypatch.setattr("app.tools.builtin.shell.sandbox_command", sandbox)
+    scope = RecoveryScope(
+        index=frozenset({"a b.txt"}),
+        cwd=tmp_path.resolve(),
+    )
+    with use_workspace_root(tmp_path), use_recovery_shell(scope):
+        if mode == "read-only":
+            with pytest.raises(ToolExecutionError, match="只读沙箱"):
+                _run_shell({"command": 'git stage -- "a b.txt"'})
+            assert subprocess.check_output(["git", "ls-files"], cwd=tmp_path) == b""
+        else:
+            assert "[exit code: 0]" in _run_shell({"command": 'git stage -- "a b.txt"'})
+            assert subprocess.check_output(["git", "show", ":a b.txt"], cwd=tmp_path) == b"new content\n"
+    sandbox.assert_not_called()
+
+
 def test_run_shell_success_includes_stdout_and_exit_code(monkeypatch, tmp_path):
     monkeypatch.setenv("WORKSPACE_ROOT", str(tmp_path))
 

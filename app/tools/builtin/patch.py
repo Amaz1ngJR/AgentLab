@@ -9,6 +9,7 @@ import threading
 import time
 
 from app.config.loader import workspace_root
+from app.agent.recovery_git import check_recovery_file_change
 from app.tools.registry import Tool, ToolExecutionError
 from app.tools.builtin.files import atomic_write_text, read_text_preserving
 
@@ -224,7 +225,8 @@ def apply_patch(args: dict) -> str:
                 if _current(change) != change.before:
                     raise ToolExecutionError(f"file changed during patch: {change.path}")
                 if change.after is None:
-                    change.path.unlink()
+                    with check_recovery_file_change(change.path, None):
+                        change.path.unlink()
                 else:
                     atomic_write_text(change.path, change.after, permissions=change.mode)
                 applied.append(change)
@@ -235,7 +237,8 @@ def apply_patch(args: dict) -> str:
                     if _current(change) != change.after:
                         raise ToolExecutionError("concurrent change")
                     if change.before is None:
-                        change.path.unlink()
+                        with check_recovery_file_change(change.path, None):
+                            change.path.unlink()
                     else:
                         atomic_write_text(change.path, change.before, permissions=change.mode)
                 except Exception:

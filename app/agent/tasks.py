@@ -261,7 +261,7 @@ class TaskStore:
         """卡死:还有未完成任务,但没有一个现在能跑(依赖被 failed/blocked 卡住)。"""
         return self.has_open() and not self.has_runnable()
 
-    def snapshot(self) -> list[dict]:
+    def snapshot(self, *, turn_only: bool = False) -> list[dict]:
         """导出 UI / 审计用的纯数据快照(不含内部引用)。"""
         return [
             {
@@ -277,6 +277,7 @@ class TaskStore:
                 **({"recovered_by": t.recovered_by} if t.recovered_by else {}),
             }
             for t in self._tasks
+            if not turn_only or (t.id, t.content, t.status) not in self._inherited_tasks
         ]
 
     def restore(self, snapshot: list[dict]) -> None:

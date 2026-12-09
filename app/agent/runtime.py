@@ -2,14 +2,24 @@
 from __future__ import annotations
 
 import hashlib
+import json
 import math
 import re
 import time
+from datetime import datetime, timezone
 from contextlib import nullcontext
 from dataclasses import dataclass, field
+from enum import StrEnum
 from typing import Any, Callable, ContextManager, Optional
 
 from app.agent import events
+from app.agent.context_budget import (
+    ContextBudget,
+    ensure_request_budget,
+    estimate_messages_tokens,
+    estimate_tokens,
+)
+from app.agent.context import ContextBudgetExceeded
 from app.agent.tool_batch import ToolCallBatch
 from app.agent.approval import ApprovalPolicy, ApprovalResult, AutoApprove, request_tool_approval
 from app.agent.cancel import CancelToken, Cancelled, apply_steering
@@ -17,6 +27,10 @@ from app.agent.events import RunEvent
 from app.agent.execution_plan import READ_ONLY_TOOLS
 from app.agent.mode_router import ExecutionMode, ModeRouter, SessionState
 from app.agent.progress import PROGRESS_TOOL, describe_plan_change, progress_text
+from app.agent.recovery_git import (
+    RecoveryScope, checkpoint_matches_scope, protected_index_paths, recovery_read_only, recovery_snapshot,
+    recovery_write_scope, scoped_file_states, track_recovery_files, use_recovery_shell,
+)
 from app.agent.tasks import TaskStore
 from app.agent.terminal_execution import COMMAND_TOOLS, EXECUTING_TOOLS, TerminalExecution
 from app.util.subscribers import SubscriberList
@@ -25,6 +39,18 @@ from app.models.protocol import ToolResult
 from app.models.codex_turn import codex_turn
 from app.models.router import ModelRouter, call_create_message
 from app.tools.registry import ToolRegistry, delegated_manager
+
+
+class TurnContextScope(StrEnum):
+    FULL = "full"
+    ISOLATED = "isolated"
+
+
+@dataclass(frozen=True)
+class ScopeDecision:
+    scope: TurnContextScope
+    reason: str
+
 
 DEFAULT_SYSTEM_PROMPT = """你是 AgentLab,一个本地编码助手。
 
@@ -102,6 +128,71 @@ MAX_FORCED_TOOL_RETRIES = 1
 
 _CONTINUATION = re.compile(r"(?:请\s*)?(?:继续(?:执行|操作|复现)?|接着做|continue)[。！.!]?\s*", re.I)
 _QUESTION_OPENERS = ("如何", "怎么", "为什么", "how ", "why ", "check if ", "check whether ")
+
+# 恢复记录只保存可核对的操作摘要。工具参数可能包含整份文件正文或补丁，
+# 若原样落盘并注入恢复提示词，会让后续请求必然超预算、再也无法恢复。
+RECOVERY_STEP_LIMIT = 40
+RECOVERY_ARG_VALUE_LIMIT = 160
+RECOVERY_OUTPUT_LIMIT = 500
+RECOVERY_PROMPT_STEP_LIMIT = 20
+RECOVERY_PROMPT_ARG_WIDTH = 200
+RECOVERY_PROMPT_CHAR_LIMIT = 4000
+
+
+def _summarize_recovery_value(value: Any) -> Any:
+    if isinstance(value, str) and len(value) > RECOVERY_ARG_VALUE_LIMIT:
+        return f"[{len(value)} 字符] {value[:RECOVERY_ARG_VALUE_LIMIT]}…"
+    return value
+
+
+def _summarize_recovery_args(arguments: Any) -> dict[str, Any]:
+    if not isinstance(arguments, dict):
+        return {"value": _summarize_recovery_value(arguments)}
+    return {str(key): _summarize_recovery_value(value) for key, value in arguments.items()}
+
+
+def _normalize_completed_steps(steps: Any) -> list[dict[str, Any]]:
+    """截断参数正文并限制条数；旧记录读回时同样经过这里。"""
+    if not isinstance(steps, list):
+        return []
+    normalized: list[dict[str, Any]] = []
+    for step in steps:
+        if not isinstance(step, dict):
+            continue
+        item = dict(step)
+        item["args"] = _summarize_recovery_args(step.get("args"))
+        if isinstance(item.get("output"), str) and len(item["output"]) > RECOVERY_OUTPUT_LIMIT:
+            item["output"] = item["output"][:RECOVERY_OUTPUT_LIMIT]
+        normalized.append(item)
+    return normalized[-RECOVERY_STEP_LIMIT:]
+
+
+def _format_completed_steps(steps: Any) -> str:
+    """把已完成步骤渲染成有长度上限的提示词片段。"""
+    steps = _normalize_completed_steps(steps)
+    if not steps:
+        return "无"
+    shown = steps[-RECOVERY_PROMPT_STEP_LIMIT:]
+    lines = []
+    for step in shown:
+        rendered = json.dumps(step.get("args"), ensure_ascii=False, default=str)
+        if len(rendered) > RECOVERY_PROMPT_ARG_WIDTH:
+            rendered = rendered[:RECOVERY_PROMPT_ARG_WIDTH] + "…"
+        lines.append(f"- {step.get('tool') or ''} {rendered}")
+    text = "\n".join(lines)
+    omitted = len(steps) - len(shown)
+    if omitted > 0:
+        text = f"（更早 {omitted} 步已省略）\n" + text
+    if len(text) > RECOVERY_PROMPT_CHAR_LIMIT:
+        text = text[-RECOVERY_PROMPT_CHAR_LIMIT:]
+    return text
+
+
+def format_record_time(value: Any) -> str:
+    """兼容内存里的 epoch 浮点与落盘后的 ISO 字符串。"""
+    if isinstance(value, (int, float)) and not isinstance(value, bool):
+        return time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(value))
+    return str(value or "")
 
 
 def _requires_terminal_execution(text: str) -> bool:
@@ -311,6 +402,20 @@ class AgentSession:
         self.child_checkpoint = lambda records: None
         self._delegation_allowed = False
         self._commit_message_only = False
+        # 任务级上下文作用域：与 ExecutionMode 正交，决定本轮发送哪些历史。
+        self._turn_scope: ScopeDecision | None = None
+        self._turn_allowed_tools: frozenset[str] | None = None
+        self._turn_has_side_effects = False
+        self._turn_requests_sent = False
+        self._turn_completed_steps: list[dict[str, Any]] = []
+        self._turn_recovery: dict[str, Any] | None = None
+        self._resume_partial_paths: set[str] = set()
+        self.recovery_records: list[dict[str, Any]] = []
+        self.recovery_sink: Callable[[dict[str, Any]], int | None] | None = None
+        self.recovery_checkpoint_sink: Callable[[int, dict[str, Any]], None] | None = None
+        self.recovery_status_sink: Callable[[int, str], None] | None = None
+        self.context_plan_records: list[dict[str, Any]] = []
+        self.context_plan_sink: Callable[[dict[str, Any]], None] | None = None
         self.tools = tools
         self.approval: ApprovalPolicy = approval or AutoApprove()
         from app.tools.builtin import with_tool_guidance
@@ -409,14 +514,24 @@ class AgentSession:
         base_prompt = getattr(self, "base_system_prompt", self.system_prompt)
         self._delegation_workflow = ""
         self._turn_guidance = ""
-        if self._commit_message_only:
+        scope = getattr(self, "_turn_scope", None)
+        if scope is not None and scope.scope is TurnContextScope.ISOLATED:
             self.system_prompt = base_prompt
-            self._turn_guidance = (
-                "【以下 Git 工作流仅适用于本轮】\n"
-                "根据 Git 差异和近期提交风格拟定提交说明。用户指定暂存区时，只查看暂存的改动。"
-                "把互不依赖的 Git 查询放到同一批工具调用；先读统计和少量近期提交样例，"
-                "只有证据不足时才读有针对性的 diff。"
-            )
+            if scope.reason == "commit_message":
+                self._turn_guidance = (
+                    "【以下 Git 工作流仅适用于本轮】\n"
+                    "根据 Git 差异和近期提交风格拟定提交说明。用户指定暂存区时，只查看暂存的改动。"
+                    "把互不依赖的 Git 查询放到同一批工具调用；先读统计和少量近期提交样例，"
+                    "只有证据不足时才读有针对性的 diff。"
+                )
+            else:
+                self._turn_guidance = (
+                    "【以下 Git 工作流仅适用于本轮】\n"
+                    "先核对当前工作区与暂存区，再继续已暂停的工作；"
+                    "不要读取与本任务无关的会话历史；不要重复暂存已完成的路径或 hunk。"
+                    "请用文件工具编辑文件，用 shell 的 git add -- <文件> 暂存指定文件，"
+                    "已暂存部分改动的路径请用 git apply --cached -- <补丁文件>。"
+                )
             return
         if catalog is None:
             self.system_prompt = base_prompt
@@ -438,9 +553,16 @@ class AgentSession:
             self._orch._system = self.system_prompt
 
     def _tools_for_task(self, task: str, *, mode: str = "direct") -> list[dict[str, Any]]:
-        if self._commit_message_only:
-            return [tool.to_schema() for tool in self.tools.all()
-                    if tool.name in {"shell", "read_tool_output"}]
+        scope = getattr(self, "_turn_scope", None)
+        if scope is not None and scope.scope is TurnContextScope.ISOLATED:
+            if scope.reason == "commit_message":
+                names = {"shell", "read_tool_output"}
+            else:
+                names = READ_ONLY_TOOLS | {"shell", "apply_patch", "edit_file", "write_file", "todo_write"}
+            selected = [tool for tool in self.tools.all() if tool.name in names]
+            self._turn_allowed_tools = frozenset(tool.name for tool in selected)
+            return [tool.to_schema() for tool in selected]
+        self._turn_allowed_tools = None
         selector = getattr(self.tools, "schemas_for_task", None)
         tools = selector(task, mode=mode) if callable(selector) else self.tools.schemas()
         if not getattr(self.llm, "supports_vision", False):
@@ -571,6 +693,7 @@ class AgentSession:
                     pass
 
     def reset(self) -> None:
+        self._supersede_recoveries()
         # 就地清空 messages(而非重新赋值),保持 Orchestrator 共享的引用有效
         self.messages.clear()
         self._pending_terminal_sessions.clear()
@@ -635,6 +758,231 @@ class AgentSession:
         )
         return selected
 
+    def _estimate_request_tokens(self, messages: list[dict[str, Any]], tools: Any) -> int:
+        if self.context_manager is not None:
+            try:
+                return int(self.context_manager.estimate(
+                    messages, system=self.system_prompt, tools=tools,
+                ))
+            except Exception:
+                pass
+        import json
+        return (estimate_messages_tokens(messages) + estimate_tokens(self.system_prompt)
+                + estimate_tokens(json.dumps(tools or [], ensure_ascii=False)))
+
+    def _emit_context_plan(
+        self,
+        request_messages: list[dict[str, Any]],
+        tools: Any,
+        estimated: int | None,
+        *,
+        projection: str,
+    ) -> None:
+        """发出本轮出站请求的本地计划，不混入服务端传输/缓存事实。"""
+        scope = self._turn_scope
+        if scope is None:
+            return
+        if estimated is None:
+            estimated = self._estimate_request_tokens(request_messages, tools)
+        # 与出站字节保持一致：键序本身属于前缀，不能用 sort_keys 规范化，
+        # 否则会漏报 tool schema / 参数的换序。
+        prefix = json.dumps(
+            [self.system_prompt, tools, request_messages[:1]],
+            ensure_ascii=False, default=str,
+        )
+        payload = {
+            "scope": scope.scope.value,
+            "reason": scope.reason,
+            "source_items": len(self.messages),
+            "planned_items": len(request_messages),
+            "estimated_input_tokens": int(estimated),
+            "projection": projection,
+            "prefix_hash": "sha256:" + hashlib.sha256(prefix.encode()).hexdigest(),
+        }
+        self._emit_run_event(RunEvent(kind=events.CONTEXT_PLAN, payload=payload))
+        record = dict(payload)
+        record["session_id"] = getattr(self, "session_id", "")
+        record["created_at"] = datetime.now(timezone.utc).isoformat()
+        self.context_plan_records.append(record)
+        if len(self.context_plan_records) > 200:
+            del self.context_plan_records[:-200]
+        if self.context_plan_sink is not None:
+            self.context_plan_sink(record)
+
+    def _assert_isolated_outbound(self, messages: list[dict[str, Any]]) -> None:
+        """隔离轮的出站请求不得包含主历史对象；重试/steering 都必须复用隔离列表。"""
+        old_ids = {id(item) for item in self.messages}
+        if any(id(item) in old_ids for item in messages):
+            raise RuntimeError("isolated turn leaked main conversation history into request")
+
+    def _tool_has_side_effect(self, name: str, arguments: dict[str, Any]) -> bool:
+        if name in READ_ONLY_TOOLS:
+            return False
+        if name == "shell":
+            from app.agent.exec_policy import is_read_only_command
+
+            return not is_read_only_command(str(arguments.get("command") or arguments.get("cmd") or ""))
+        return True
+
+    def _save_turn_recovery(self, user_input: str, reason: str, fingerprint: dict) -> dict[str, Any]:
+        from app.util.redact import redact_value
+
+        remaining = [task.content for task in self.task_store.turn_tasks()
+                     if task.status != "completed"]
+        # 同一会话只保留一个可恢复点：更早的 suspended 记录已无法被 /resume 取到。
+        self._supersede_recoveries()
+        record = {
+            "session_id": getattr(self, "session_id", ""),
+            "scope": self._turn_scope.scope.value if self._turn_scope else "isolated",
+            "task_text": redact_value(user_input),
+            "completed_steps": redact_value(
+                _normalize_completed_steps(self._turn_completed_steps)),
+            "remaining_steps": redact_value(remaining),
+            "task_plan": redact_value(self.task_store.snapshot(turn_only=True)),
+            "workspace_fingerprint": recovery_snapshot(fingerprint),
+            "pause_reason": reason,
+            "status": "suspended",
+            "created_at": time.time(),
+        }
+        self._turn_recovery = record
+        self.recovery_records.append(record)
+        if self.recovery_sink is not None:
+            record["recovery_id"] = self.recovery_sink(record)
+        return record
+
+    def _workspace_fingerprint(self) -> dict[str, Any]:
+        from app.agent.recovery_git import workspace_fingerprint
+
+        return workspace_fingerprint()
+
+    def _checkpoint_resumed_recovery(
+        self, recovery: dict[str, Any], fingerprint: dict[str, Any], *, update_plan: bool = False,
+    ) -> None:
+        """Persist confirmed progress before another tool or model request runs."""
+        from app.util.redact import redact_value
+
+        checkpoint = {
+            "completed_steps": redact_value(
+                _normalize_completed_steps(self._turn_completed_steps)),
+            "workspace_fingerprint": recovery_snapshot(fingerprint),
+        }
+        if update_plan:
+            checkpoint["task_plan"] = redact_value(self.task_store.snapshot(turn_only=True))
+            checkpoint["remaining_steps"] = redact_value([
+                task.content for task in self.task_store.turn_tasks() if task.status != "completed"
+            ])
+        recovery_id = recovery.get("recovery_id")
+        if recovery_id is not None and self.recovery_checkpoint_sink is not None:
+            self.recovery_checkpoint_sink(recovery_id, checkpoint)
+        recovery.update(checkpoint)
+        self._resume_partial_paths.update(protected_index_paths(fingerprint))
+
+    def verify_recovery(
+        self, record: dict[str, Any], *, current: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        """按 index 内容而不是文件名核对恢复记录；不一致时 fail closed。"""
+        expected = record.get("workspace_fingerprint") or {}
+        if current is None:
+            current = self._workspace_fingerprint()
+        if expected.get("unreadable") or current.get("unreadable"):
+            return {"ready": False, "reason": "git_state_unavailable",
+                    "message": "无法核对暂停时或当前的 Git 状态，已停止自动恢复。"}
+        if (expected.get("untracked_blobs") or {}) != (current.get("untracked_blobs") or {}):
+            return {"ready": False, "reason": "untracked_changed",
+                    "message": "未跟踪文件的内容或清单无法与暂停时对上，已停止自动恢复。"}
+        if "branch" in expected and expected["branch"] != current.get("branch"):
+            return {"ready": False, "reason": "branch_changed",
+                    "message": "当前分支与暂停时不同，已停止自动恢复。"}
+        if not expected:
+            return {
+                "ready": True, "reason": "no_fingerprint",
+                "changed_paths": [], "missing_paths": [], "message": "",
+            }
+        if "head" in expected and current.get("head") != expected["head"]:
+            return {
+                "ready": False, "reason": "head_changed",
+                "changed_paths": [], "missing_paths": [],
+                "message": (
+                    f"HEAD 已变化（暂停时 {expected.get('head', '')[:12]}，"
+                    f"当前 {current.get('head', '')[:12]}），不自动恢复。"
+                ),
+            }
+        expected_blobs = expected.get("index_blobs")
+        if expected_blobs is None:
+            ready = expected.get("index_sha256") == current.get("index_sha256")
+            return {
+                "ready": ready,
+                "reason": "ok" if ready else "index_changed",
+                "changed_paths": [], "missing_paths": [],
+                "message": "" if ready else "当前 Git 索引与暂停时不一致，不自动恢复。",
+            }
+        current_blobs = current.get("index_blobs") or {}
+        missing = sorted(path for path in expected_blobs if path not in current_blobs)
+        changed = sorted(
+            path for path, blob in current_blobs.items() if expected_blobs.get(path) != blob
+        )
+        if not missing and not changed and all(
+            key not in expected or expected[key] == current.get(key)
+            for key in ("index_sha256", "status_sha256", "worktree_sha256", "staged_paths",
+                        "index_entries", "index_inventory", "index_inventory_sha256", "worktree_entries", "root")
+        ):
+            return {
+                "ready": True, "reason": "ok",
+                "changed_paths": [], "missing_paths": [], "message": "",
+            }
+        parts = []
+        if changed:
+            parts.append(
+                "以下路径的 index 内容与暂停时不一致（可能是外部改动或只暂存了部分 hunk）："
+                + "、".join(changed)
+                + "。禁止 git add <path> 整文件暂存，只允许 git apply --cached 精确 patch；"
+                "请先核对 git diff --cached。"
+            )
+        if missing:
+            parts.append("以下路径已不在 index 中：" + "、".join(missing) + "。")
+        return {
+            "ready": False, "reason": "index_changed",
+            "changed_paths": changed, "missing_paths": missing,
+            "message": " ".join(parts) or "Git 索引或工作区状态与暂停时不一致，不自动恢复。",
+        }
+
+    def latest_recovery(self) -> dict[str, Any] | None:
+        for record in reversed(self.recovery_records):
+            if record.get("status") == "suspended":
+                return record
+        return None
+
+    def _supersede_recoveries(self) -> None:
+        for record in self.recovery_records:
+            if record.get("status") != "suspended":
+                continue
+            if self.recovery_status_sink is not None and record.get("recovery_id") is not None:
+                self.recovery_status_sink(record["recovery_id"], "superseded")
+            record["status"] = "superseded"
+
+    def _restore_merged_plan(self, inherited: list[dict[str, Any]]) -> None:
+        """把本轮任务结果合并回会话原有计划，而不是整表覆盖。
+
+        恢复轮只以本轮计划对外可见，但 todo_write / replace_all 可能让
+        store 暂时只保留本轮任务；结束时必须保留更早轮次的任务，并采用
+        本轮最新状态，避免刚完成的恢复任务从任务面板消失。
+        """
+        merged: dict[str, dict[str, Any]] = {}
+        order: list[str] = []
+        for task in inherited:
+            tid = str(task.get("id") or "")
+            if tid and tid not in merged:
+                merged[tid] = task
+                order.append(tid)
+        for task in self.task_store.snapshot():
+            tid = str(task.get("id") or "")
+            if not tid:
+                continue
+            if tid not in merged:
+                order.append(tid)
+            merged[tid] = task
+        self.task_store.restore([merged[tid] for tid in order])
+
     @property
     def execution_mode(self) -> ExecutionMode | None:
         """返回最近一次选定模式。"""
@@ -677,12 +1025,13 @@ class AgentSession:
         explicit_process = resume and target in pending
         unfinished_tasks = self.task_store.has_open() or bool(self.task_store.summary().get("failed"))
         continuation = bool(_CONTINUATION.fullmatch(target))
+        recovery = self.latest_recovery() if (resume or continuation) and not explicit_process else None
         resume_task = unfinished_tasks and not explicit_process and (resume or continuation)
-        resume = resume or resume_task
+        resume = resume or resume_task or recovery is not None
         running = {}
         if explicit_process:
             running[target] = pending.pop(target)
-        elif not unfinished_tasks and (resume or continuation):
+        elif recovery is None and not unfinished_tasks and (resume or continuation):
             running, pending = pending, {}
         continuing_process = bool(running)
         terminal_execution = TerminalExecution(running=running, untracked=pending)
@@ -704,11 +1053,79 @@ class AgentSession:
             # The non-resume planner clears the task store. An independent
             # follow-up uses the direct read loop and leaves the plan available.
             mode = ExecutionMode.DIRECT
-        self._commit_message_only = (
+        commit_message = (
             not continuing_process and mode is ExecutionMode.DIRECT and not images and not resume
             and self.tools.get("shell") is not None
             and _is_commit_message_request(user_input)
         )
+        self._resume_partial_paths = set()
+        recovery_plan: list[dict] = []
+        other_plan: list[dict] = []
+        if recovery is not None:
+            check = self.verify_recovery(recovery)
+            if not check.get("ready", True):
+                self.last_run_status = "blocked"
+                self.last_run_error = f"recovery_conflict: {check.get('reason', 'unknown')}"
+                text = check.get("message") or "当前工作区与恢复记录不一致，已停止自动恢复。"
+                self._emit_turn_event(TurnEvent(kind="text", text=text))
+                return text
+            self._resume_partial_paths = (
+                set(check.get("changed_paths") or [])
+                | protected_index_paths(recovery.get("workspace_fingerprint") or {})
+            )
+            mode = ExecutionMode.DIRECT
+            from app.util.redact import redact_value
+
+            session_plan = self.task_store.snapshot()
+            stored_plan = recovery.get("task_plan")
+            if stored_plan is None:
+                # Older records only saved unfinished task descriptions.
+                current_ids = {task["content"]: task["id"] for task in session_plan}
+                recovery_plan = [
+                    {"id": current_ids.get(step, f"resume-{i}"), "content": step, "status": "pending"}
+                    for i, step in enumerate(recovery.get("remaining_steps") or [], 1)
+                    if isinstance(step, str) and step
+                ]
+            else:
+                recovery_plan = [task for task in stored_plan if isinstance(task, dict) and task.get("id")]
+            identities = {(str(task["id"]), str(task.get("content") or "")) for task in recovery_plan}
+            other_plan = [task for task in session_plan if (task["id"], task["content"]) not in identities]
+            plan = redact_value([
+                {key: task.get(key) for key in ("id", "content", "status")}
+                for task in recovery_plan
+            ])
+            user_input = (
+                f"恢复原任务：{recovery.get('task_text', '')}\n"
+                f"暂停前操作：\n{_format_completed_steps(recovery.get('completed_steps'))}\n"
+                f"任务清单：{plan or '未保存明确计划，先只读核对并重新判断剩余工作。'}\n"
+                "先核对当前状态，只处理尚未完成的工作。"
+                "验证完成后，用 todo_write 更新对应任务。"
+                "部分暂存文件只允许应用精确的暂存区补丁。\n"
+                f"本次补充：{user_input}"
+            )
+        if continuing_process:
+            self._turn_scope = ScopeDecision(TurnContextScope.FULL, "continuing_process")
+        elif recovery is not None:
+            self._turn_scope = ScopeDecision(
+                TurnContextScope.ISOLATED, "resume_recovery",
+            )
+        elif commit_message:
+            self._turn_scope = ScopeDecision(
+                TurnContextScope.ISOLATED, "commit_message",
+            )
+        else:
+            self._turn_scope = ScopeDecision(TurnContextScope.FULL, "session_history")
+        self._commit_message_only = (
+            self._turn_scope.scope is TurnContextScope.ISOLATED
+            and self._turn_scope.reason == "commit_message"
+        )
+        self._turn_has_side_effects = recovery is not None
+        self._turn_requests_sent = False
+        self._turn_completed_steps = (
+            _normalize_completed_steps(recovery.get("completed_steps")) if recovery else []
+        )
+        self._turn_recovery = None
+        self._turn_allowed_tools = None
         read_only_followup = read_only_followup or self._commit_message_only
         # Classified once per turn; the direct loop and the orchestrator both
         # read it from here. Without an execution tool there is nothing to
@@ -729,15 +1146,6 @@ class AgentSession:
                 "仅在历史记录表明进程与当前任务有关时按 ID 轮询，不要重复启动同一命令；"
                 "拿到退出结果后继续完成任务的剩余步骤。"
             )
-        if not self._commit_message_only and hasattr(self, "memory_context"):
-            previous_memory = next((item["content"] for item in reversed(self.messages)
-                                    if item.get("_agentlab_memory_context")), None)
-            if self.memory_context or previous_memory is not None:
-                memory = ("【本会话的最新记忆，替代此前的记忆提示】\n"
-                          + (self.memory_context or "当前无相关记忆。"))
-                if previous_memory != memory:
-                    self.messages.append({"role": "user", "content": memory,
-                                          "_agentlab_memory_context": True})
         self._last_mode = mode
         # 每条路径都发事件：Direct 也要让 CLI/协议订阅方知道这轮没有走 Planner。
         self._emit_run_event(RunEvent(
@@ -762,8 +1170,10 @@ class AgentSession:
             self.last_run_status = "blocked"
             self.last_run_error = "上轮写入子任务仍在停止中；保留作用域锁，不能开始新写入运行。"
             return self.last_run_error
+        if not resume and re.match(r"^(?:新任务|new task)\s*[:：]", target, re.IGNORECASE):
+            self._supersede_recoveries()
         latest_records = []
-        if self.child_records:
+        if self.child_records and recovery is None:
             latest_run = max(self.child_records, key=lambda record: (
                 record.get("parent_started_at", record.get("started_at", 0)),
                 record.get("started_at", 0),
@@ -796,7 +1206,10 @@ class AgentSession:
         )
         # A question about the code must not create a new delegated run over a
         # pending delivery or give its model access to the old delivery tools.
-        delegation_policy = "off" if read_only_followup and pending_delivery else self.delegation_policy
+        delegation_policy = (
+            "off" if recovery is not None or (read_only_followup and pending_delivery)
+            else self.delegation_policy
+        )
         newly_allowed = delegation_allowed(
             delegation_policy, user_input,
             workflow=getattr(self, "_delegation_workflow", ""),
@@ -810,6 +1223,28 @@ class AgentSession:
             delegation_policy, user_input,
             workflow=getattr(self, "_delegation_workflow", "") + resume_workflow,
         )
+        if resume and self._delegation_allowed and latest_records:
+            budget = latest_records[-1].get("budget", {})
+            if AgentManager.checkpoint_seconds_left(budget) <= 0:
+                self._pending_terminal_sessions = terminal_execution.untracked | terminal_execution.running
+                self.last_goal = ""
+                self.last_run_status = "blocked"
+                self.last_run_error = (
+                    "原运行的时间预算已过期。请用一条新消息写明剩余目标，以新一轮的预算继续。"
+                )
+                self._emit_run_event(RunEvent(kind=events.RUN_FAILED, text=self.last_run_error,
+                                             reason="resume_budget_expired"))
+                return self.last_run_error
+
+        if not self._commit_message_only and hasattr(self, "memory_context"):
+            previous_memory = next((item["content"] for item in reversed(self.messages)
+                                    if item.get("_agentlab_memory_context")), None)
+            if self.memory_context or previous_memory is not None:
+                memory = ("【本会话的最新记忆，替代此前的记忆提示】\n"
+                          + (self.memory_context or "当前无相关记忆。"))
+                if previous_memory != memory:
+                    self.messages.append({"role": "user", "content": memory,
+                                          "_agentlab_memory_context": True})
         source = self.tools
 
         def checkpoint(records):
@@ -841,9 +1276,13 @@ class AgentSession:
             self._emit_run_event(RunEvent(kind=events.RUN_FAILED, text=text))
             return text
         try:
+            if recovery is not None:
+                self.task_store.restore(recovery_plan)
+                self.task_store.begin_turn(show_inherited=True)
             if mode is ExecutionMode.DIRECT:
                 answer = self._chat_legacy(user_input, images=images, cancel=cancel,
-                                           read_only_followup=read_only_followup, terminal_execution=terminal_execution)
+                                           terminal_execution=terminal_execution,
+                                           recovery=recovery)
             else:
                 answer = self._chat_orchestrated(user_input, images=images, cancel=cancel, resume=resume)
             manager.pump()
@@ -873,6 +1312,12 @@ class AgentSession:
                 self.last_run_error = "任务清单尚未完成：" + "; ".join(open_tasks)
                 answer += "\n\n" + self.last_run_error
                 self._emit_run_event(RunEvent(kind=events.RUN_FAILED, text=self.last_run_error))
+            if recovery is not None and (self.last_run_status == "completed" or self._turn_recovery is not None):
+                status = "completed" if self.last_run_status == "completed" else "resumed"
+                updater = getattr(self, "recovery_status_sink", None)
+                if callable(updater) and recovery.get("recovery_id") is not None:
+                    updater(recovery["recovery_id"], status)
+                recovery["status"] = status
             return answer
         except Cancelled as exc:
             cancel.cancel(exc.reason or "operation_cancelled")
@@ -889,6 +1334,8 @@ class AgentSession:
                     self.last_turn_usage[key] = self.last_turn_usage.get(key, 0) + value
                     self.cumulative_usage[key] = self.cumulative_usage.get(key, 0) + value
             finally:
+                if other_plan:
+                    self._restore_merged_plan(other_plan)
                 self._pending_terminal_sessions = terminal_execution.untracked | terminal_execution.running
                 self.tools = source
                 if self._orch is not None:
@@ -960,25 +1407,14 @@ class AgentSession:
         *,
         images: list[ImageAttachment] | None = None,
         cancel: Optional[CancelToken] = None,
-        read_only_followup: bool = False,
         terminal_execution: TerminalExecution,
+        recovery: dict[str, Any] | None = None,
     ) -> str:
-        isolated = self._commit_message_only
+        isolated = bool(self._turn_scope and self._turn_scope.scope is TurnContextScope.ISOLATED)
         fork = getattr(self.llm, "fork", None)
         isolated_llm = fork() if isolated and callable(fork) else None
         request_llm = isolated_llm if isolated_llm is not None else self.llm
         messages = [] if isolated else self.messages
-        previous_messages = len(messages)
-        projected_history = None
-        if (not isolated and read_only_followup and self.context_manager is not None
-                and getattr(self.context_manager, "auto_compact", False)):
-            from app.agent.context import project_read_only_history
-            history = project_read_only_history(
-                self.messages, replays_encrypted_reasoning=getattr(self.llm, "replays_encrypted_reasoning", False),
-                safe_input_limit=self.context_manager.budget.safe_input_limit,
-            )
-            if history is not self.messages:
-                projected_history = history
         if self._turn_guidance:
             messages.append({"role": "user", "content": self._turn_guidance,
                                   "_agentlab_turn_guidance": True})
@@ -994,12 +1430,47 @@ class AgentSession:
         turn_start = time.monotonic()
 
         response_text = ""
+        accepted_steering: list[str] = []
+        checkpoint_safe = True
+
+        def block_unconfirmed_recovery() -> str:
+            self.last_run_status = "blocked"
+            self.last_run_error = "recovery_checkpoint_unconfirmed"
+            text = "恢复过程中存在未确认的改动，保留了上一个恢复点。请先核对 Git 状态。"
+            self._emit_turn_event(TurnEvent(kind="text", text=text))
+            return text
+
+        def pause_for_context_budget() -> str:
+            if recovery is not None:
+                if checkpoint_safe and self.verify_recovery(recovery)["ready"]:
+                    self.last_run_status = "budget_exhausted"
+                    self.last_run_error = "context_budget_exhausted"
+                    text = "本轮再次达到上下文预算上限。可用 /resume 从已保存的进度继续。"
+                else:
+                    self.last_run_status = "blocked"
+                    self.last_run_error = "context_budget_recovery_unavailable"
+                    text = "本轮再次达到上下文预算上限，且存在未确认改动。请先核对 Git 状态。"
+                self._emit_turn_event(TurnEvent(kind="text", text=text))
+                return text
+            fingerprint = self._workspace_fingerprint()
+            if fingerprint.get("unreadable"):
+                self.last_run_status = "blocked"
+                self.last_run_error = "context_budget_recovery_unavailable"
+                text = "本轮在上下文超限前已经执行操作。无法核对 Git 状态，请检查现有改动后继续。"
+            else:
+                self._save_turn_recovery(user_input, "context_budget", fingerprint)
+                self.last_run_status = "budget_exhausted"
+                self.last_run_error = "context_budget_exhausted"
+                text = "本轮已达到上下文预算上限，已保存恢复记录。请使用 /resume 核对当前 Git 状态后继续。"
+            self._emit_turn_event(TurnEvent(kind="text", text=text))
+            return text
+
         try:
             if isolated_llm is not None and getattr(isolated_llm, "provider", None) == "openai_chatgpt":
                 from uuid import uuid4
                 isolated_llm.bind_cache_scope(uuid4().hex)
             empty_rounds = 0
-            action_request = self._commit_message_only or self._turn_expectation.use_tools
+            action_request = isolated or self._turn_expectation.use_tools
             inspect_text_before_display = action_request or (
                 "[pasted text" in user_input.lower() or "历史工具调用" in user_input
             )
@@ -1016,10 +1487,6 @@ class AgentSession:
             terminal_followup = None
             max_steps = self.max_steps
             tool_context = user_input
-            workspace_changed = False
-            verification_rounds = 0
-            verification_compaction_checked = False
-            consecutive_low_cache = 0
 
             def record_usage(usage):
                 for key, value in usage.items():
@@ -1027,20 +1494,11 @@ class AgentSession:
                     self.cumulative_usage[key] = self.cumulative_usage.get(key, 0) + value
 
             def consume_steering():
-                nonlocal tool_context, isolated, messages, request_llm
+                nonlocal tool_context
                 steering = apply_steering(cancel, messages)
                 if steering:
+                    accepted_steering.extend(steering)
                     tool_context += "\n" + "\n".join(steering)
-                    if self._commit_message_only:
-                        self.messages.extend(item for item in messages if not item.get("_agentlab_instruction"))
-                        messages = self.messages
-                        request_llm = self.llm
-                        isolated = False
-                        self._commit_message_only = False
-                        self._prepare_skill_context(tool_context)
-                        if self._turn_guidance:
-                            messages.append({"role": "user", "content": self._turn_guidance,
-                                                  "_agentlab_turn_guidance": True})
                 return steering
 
             step_index = -1
@@ -1055,14 +1513,12 @@ class AgentSession:
                     ))
                     return "已中断。"
                 steering = consume_steering()
-                if steering or workspace_changed:
-                    projected_history = None
                 manager = delegated_manager(self.tools)
                 if manager is not None:
                     manager.deliver(messages)
                     manager.charge_parent_round()
                 tools = self._tools_for_task(tool_context, mode="direct")
-                progress_available = bool(tools) and not self._commit_message_only
+                progress_available = bool(tools) and not isolated
                 if progress_available:
                     tools = [*tools, PROGRESS_TOOL.to_schema()]
                 require_tool = False
@@ -1084,46 +1540,42 @@ class AgentSession:
                             tools = terminal_tools
                             require_tool = True
                             forced_tool_retries_left -= 1
+                compacted = False
                 if not isolated and self.context_manager is not None:
-                    if (projected_history is not None and getattr(request_llm, "provider", None) == "openai_chatgpt"
-                            and self.context_manager.budget.status_for(self.context_manager.estimate(
-                                messages, system=self.system_prompt, tools=tools,
-                            )) == "compact"):
-                        # The temporary read-only projection must not hide a real OAuth compaction boundary.
-                        projected_history = None
-                    compacted = False
-                    if (verification_rounds >= 2 and consecutive_low_cache >= 2
-                            and not verification_compaction_checked and not steering):
-                        from app.agent.context import VERIFICATION_COMPACTION_SECONDS
-                        if (manager is not None
-                                and manager.deadline - time.monotonic() > 2 * VERIFICATION_COMPACTION_SECONDS):
-                            verification_compaction_checked = True
-                            compacted = self.context_manager.maybe_compact(
-                                messages, system=self.system_prompt, tools=tools, cancel=cancel,
-                                verification=True, on_summary_usage=record_usage,
-                            )
-                    if not compacted and projected_history is None:
-                        warm_prefix = getattr(request_llm, "has_warm_prefix", None)
+                    try:
                         compacted = self.context_manager.compact_before_model_call(
                             messages, system=self.system_prompt, tools=tools, cancel=cancel,
-                            preserve_cached_prefix=bool(warm_prefix and not steering and not workspace_changed
-                                and warm_prefix(messages, system=self.system_prompt, tools=tools)),
                             on_summary_usage=record_usage,
                         )
-                    if compacted:
-                        projected_history = None
+                    except ContextBudgetExceeded:
+                        if self._turn_has_side_effects:
+                            return pause_for_context_budget()
+                        raise
                 request_messages = messages
-                if projected_history is not None:
-                    request_messages = projected_history + messages[previous_messages:]
-                    if self.context_manager.budget.status_for(
-                        self.context_manager.estimate(request_messages, system=self.system_prompt, tools=tools)
-                    ) == "compact":
-                        self.context_manager.compact_before_model_call(
-                            messages, system=self.system_prompt, tools=tools, cancel=cancel,
-                            on_summary_usage=record_usage,
-                        )
-                        request_messages = messages
-                        projected_history = None
+                estimated = None
+                if isolated:
+                    self._assert_isolated_outbound(request_messages)
+                    estimated = self._estimate_request_tokens(request_messages, tools)
+                    budget = (self.context_manager.budget if self.context_manager is not None
+                              else ContextBudget.from_llm(request_llm))
+                    budget_decision = ensure_request_budget(
+                        estimated,
+                        requests_sent=self._turn_requests_sent,
+                        side_effects=self._turn_has_side_effects,
+                        budget=budget.safe_input_limit,
+                    )
+                    if budget_decision.blocked:
+                        self.last_run_status = "blocked"
+                        self.last_run_error = f"context_budget_rejected: {budget_decision.phase}"
+                        text = ("本轮已达到单笔上下文预算上限，且尚未产生文件或暂存区副作用。"
+                                "请缩小输入、附件或读取范围后重试。")
+                        self._emit_turn_event(TurnEvent(kind="text", text=text))
+                        return text
+                    if budget_decision.exhausted:
+                        return pause_for_context_budget()
+                self._emit_context_plan(
+                    request_messages, tools, estimated, projection="compacted" if compacted else "none",
+                )
                 text_streamed = False
                 streamed_parts: list[str] = []
 
@@ -1176,16 +1628,8 @@ class AgentSession:
                         require_tool=require_tool,
                     )
 
+                self._turn_requests_sent = True
                 record_usage(resp.usage)
-                cache_hit_ratio = getattr(request_llm, "cache_hit_ratio", None)
-                ratio = cache_hit_ratio(resp.usage) if callable(cache_hit_ratio) else None
-                consecutive_low_cache = consecutive_low_cache + 1 if ratio is not None and ratio < 0.5 else 0
-                prepare_history = getattr(self.llm, "prepare_request_history", None)
-                if projected_history is not None and callable(prepare_history):
-                    # Commit instruction/tool versions only after the isolated
-                    # request succeeded, using the original unsliced history.
-                    prepare_history(messages, tools or None, self.system_prompt)
-
                 # 记下服务器实际使用的模型 ID(可能被代理静默映射到别的型号)
                 if resp.actual_model:
                     self.last_actual_model = resp.actual_model
@@ -1291,6 +1735,10 @@ class AgentSession:
                             })
                             continue
                         raise RuntimeError("模型只在正文中模拟工具调用；本轮未执行任何操作")
+                    if recovery is not None and (
+                        not checkpoint_safe or not self.verify_recovery(recovery)["ready"]
+                    ):
+                        return block_unconfirmed_recovery()
                     notice = terminal_execution.completion_notice()
                     if (self._turn_expectation.use_tools and not self._commit_message_only
                             and successful_tools and successful_tools <= (READ_ONLY_TOOLS | EXECUTING_TOOLS)
@@ -1316,14 +1764,16 @@ class AgentSession:
                 empty_rounds = 0
                 tool_results: list[ToolResult] = []
                 resulted_ids: set[str] = set()
-                verified_this_batch = False
                 found_new_evidence = False
                 batch = ToolCallBatch(
                     self.tools, action_calls, cancel=cancel, denied=denied_tools,
+                    allowed=self._turn_allowed_tools,
                     on_start=lambda call: self._emit_turn_event(TurnEvent(
                         kind="tool_call", tool_name=call.name, tool_input=call.arguments, tool_call_id=call.id,
                     )),
                 )
+                if recovery is not None:
+                    batch.limit = 1
 
                 def _flush_legacy(reason: str | None = None) -> None:
                     """给未执行的工具补合成 tool_result,防止 tool_use 悬空。"""
@@ -1406,27 +1856,58 @@ class AgentSession:
                                 tool_input=call.arguments, tool_output=output, tool_error=True,
                             ))
                             continue
-                        if call.name in denied_tools:
+                        if (call.name in denied_tools
+                                or (self._turn_allowed_tools is not None
+                                    and call.name not in self._turn_allowed_tools)):
                             tool_results.append(ToolResult(
                                 tool_call_id=call.id, output=DENIED_MESSAGE, is_error=False,
                             ))
                             resulted_ids.add(call.id)
                             self._emit_turn_event(TurnEvent(kind="tool_denied", tool_name=call.name))
                             continue
+                        recovery_scope = RecoveryScope()
+                        recovery_denial = ""
+                        if (recovery is not None and call.name != "todo_write"
+                                and not recovery_read_only(call.name, call.arguments)):
+                            if checkpoint_safe:
+                                recovery_scope, recovery_denial = recovery_write_scope(
+                                    call.name, call.arguments, self._resume_partial_paths,
+                                    recovery.get("workspace_fingerprint") or {},
+                                )
+                            else:
+                                recovery_denial = "工作区存在未确认改动，已停止本次恢复的写入。"
+                        if recovery_denial:
+                            tool_results.append(ToolResult(
+                                tool_call_id=call.id, output=recovery_denial, is_error=True,
+                            ))
+                            resulted_ids.add(call.id)
+                            self._emit_turn_event(TurnEvent(
+                                kind="tool_denied", tool_name=call.name, reason=recovery_denial,
+                            ))
+                            continue
                         approval_action = (
                             tool.approval_action(call.arguments) if tool else None
                         )
+                        review_action = approval_action
+                        review_args = call.arguments
+                        if recovery_scope.index:
+                            from app.util.process_sandbox import sandbox_mode
+
+                            if sandbox_mode() == "workspace":
+                                review_action = "recovery_stage_index"
+                                review_args = {**call.arguments, "paths": sorted(recovery_scope.index)}
                         approval_result = None
-                        if approval_action and tool is not None:
+                        if review_action and tool is not None:
                             # 全自动执行模式：跳过审批直接放行
-                            if self._auto_execute_enabled and call.name != "request_confirmation":
+                            if (self._auto_execute_enabled and call.name != "request_confirmation"
+                                    and review_action == approval_action):
                                 approval_result = ApprovalResult(approved=True)
                             else:
                                 approval_result = request_tool_approval(
                                     self.approval,
                                     tool,
-                                    approval_action,
-                                    call.arguments,
+                                    review_action,
+                                    review_args,
                                 )
                                 
                                 # 检查用户是否在审批对话框选择了"自动执行"
@@ -1476,9 +1957,51 @@ class AgentSession:
                             self._emit_turn_event(TurnEvent(kind="tool_denied", tool_name=call.name))
                         else:
                             t0 = time.monotonic()
-                            terminal_exits_before = len(terminal_execution.exit_codes)
+                            exit_count = len(terminal_execution.exit_codes)
+                            modifies_state = (
+                                recovery_scope.writes if recovery is not None
+                                else self._tool_has_side_effect(call.name, call.arguments)
+                            )
+                            before = None
+                            before_files = None
+                            if recovery is not None and modifies_state:
+                                before = self._workspace_fingerprint()
+                                before_files = scoped_file_states(before, recovery_scope.paths)
+                                if (before_files is None
+                                        or not self.verify_recovery(recovery, current=before)["ready"]):
+                                    checkpoint_safe = False
+                                    reason = "工作区在恢复期间发生变化，已停止本次写入。"
+                                    tool_results.append(ToolResult(
+                                        tool_call_id=call.id, output=reason, is_error=True,
+                                    ))
+                                    resulted_ids.add(call.id)
+                                    self._emit_turn_event(TurnEvent(
+                                        kind="tool_denied", tool_name=call.name, reason=reason,
+                                    ))
+                                    _flush_legacy()
+                                    return block_unconfirmed_recovery()
+                            self._turn_has_side_effects |= modifies_state
                             plan_before = self.task_store.all() if call.name == "todo_write" else None
-                            output, is_error = batch.execute(call, approved_action=approval_action, cancel=cancel)
+                            with use_recovery_shell(
+                                recovery_scope, before, timeout=call.arguments.get("timeout") or 30,
+                                before_files=before_files,
+                            ) as expected_index, track_recovery_files(
+                                before.get("root") if before else None, before_files, recovery_scope.worktree,
+                            ) as expected_writes:
+                                output, is_error = batch.execute(call, approved_action=approval_action, cancel=cancel)
+                            write_confirmed = modifies_state and not is_error and (
+                                call.name != "shell" or terminal_execution.exit_codes[exit_count:] == [0]
+                            )
+                            if recovery is not None and modifies_state:
+                                after = self._workspace_fingerprint()
+                                if write_confirmed:
+                                    checkpoint_safe = checkpoint_matches_scope(
+                                        before, after, recovery_scope, before_files, expected_writes, expected_index,
+                                    )
+                                else:
+                                    is_error = True
+                                    checkpoint_safe = (after == before and
+                                                       scoped_file_states(after, recovery_scope.paths) == before_files)
                             if not is_error and call.name in READ_ONLY_TOOLS and call.name != "read_tool_output":
                                 key = (call.name, hashlib.sha256(output.encode("utf-8", errors="surrogatepass")).digest())
                                 if key not in observed_reads:
@@ -1499,12 +2022,19 @@ class AgentSession:
                                     binder.bind_wait_tool_result(call.id, output, is_error)
                             if not is_error and call.name not in {"todo_write", "load_skill", "request_user_input"}:
                                 successful_tools.add(call.name)
-                            if terminal_execution.file_write_tools or terminal_execution.integrated_agents:
-                                workspace_changed = True
-                            if (not is_error and workspace_changed and call.name == "shell"
-                                    and len(terminal_execution.exit_codes) > terminal_exits_before
-                                    and terminal_execution.exit_code == 0):
-                                verified_this_batch = True
+                            if not is_error and checkpoint_safe and (not modifies_state or write_confirmed):
+                                self._turn_completed_steps.append({
+                                    "tool": call.name,
+                                    "args": _summarize_recovery_args(call.arguments or {}),
+                                    "output": str(output)[:RECOVERY_OUTPUT_LIMIT],
+                                })
+                                del self._turn_completed_steps[:-RECOVERY_STEP_LIMIT]
+                            if recovery is not None and write_confirmed and checkpoint_safe:
+                                self._checkpoint_resumed_recovery(recovery, after)
+                            elif recovery is not None and call.name == "todo_write" and not is_error:
+                                self._checkpoint_resumed_recovery(
+                                    recovery, recovery.get("workspace_fingerprint") or {}, update_plan=True,
+                                )
                             self._emit_turn_event(TurnEvent(
                                 kind="tool_result",
                                 tool_name=call.name,
@@ -1521,6 +2051,9 @@ class AgentSession:
                             is_error=is_error,
                         ))
                         resulted_ids.add(call.id)
+                        if not checkpoint_safe and (cancel is None or not cancel.cancelled):
+                            _flush_legacy()
+                            return block_unconfirmed_recovery()
                 except BaseException as exc:
                     # 任何异常(含 KeyboardInterrupt)都先补齐 tool_result 配对,
                     # 防止 messages 留下悬空 tool_use 导致后续每轮 API 都报错。
@@ -1536,7 +2069,6 @@ class AgentSession:
                 # OpenAI Responses 三家不一样),Runtime 不关心
                 if tool_results:
                     messages.extend(request_llm.format_tool_results(tool_results))
-                    verification_rounds += int(verified_this_batch)
                     manager = delegated_manager(self.tools)
                     if manager is not None:
                         manager.acknowledge_tool_results(tool_results)
@@ -1576,8 +2108,14 @@ class AgentSession:
         finally:
             if isolated:
                 self.messages.append(user_message)
+                self.messages.extend({"role": "user", "content": text} for text in accepted_steering)
                 if self.last_run_status == "completed":
                     self.messages.append({"role": "assistant", "content": response_text})
+                elif self.last_run_status == "budget_exhausted":
+                    self.messages.append({
+                        "role": "assistant",
+                        "content": "[本轮因上下文预算暂停，已保存恢复记录；使用 /resume 继续剩余步骤。]",
+                    })
             close = getattr(isolated_llm, "close", None)
             if callable(close):
                 try:

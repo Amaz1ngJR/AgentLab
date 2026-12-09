@@ -354,3 +354,54 @@ def test_started_observer_failure_does_not_erase_running_child(tmp_path):
         assert len(m.children) == 2
     finally:
         m.finish()
+
+
+def test_budget_exhausted_readonly_child_is_resumable(tmp_path):
+    """对齐 Claude Code 的 max-turns 语义：预算被截断的只读子任务保留检查点，可追加预算继续。"""
+    from app.models.protocol import ModelResponse, ToolCall
+
+    def tool_call(call_id: str, path: str) -> ModelResponse:
+        return ModelResponse("", [ToolCall(call_id, "read_file", {"path": path})],
+                             {"input_tokens": 1, "output_tokens": 1}, [])
+
+    class Child(FakeRouter):
+        def create_message(self, messages, **kwargs):
+            self.calls.append({"messages": messages, **kwargs})
+            if self.responses:
+                return self.responses.pop(0)
+            return response("PARTIAL_FINDING")
+
+    class Parent(ForkRouter):
+        def fork(self):
+            return Child([tool_call("c1", "a"), tool_call("c2", "b"), tool_call("c3", "c")])
+
+    m = manager(tmp_path)
+    m.llm = Parent([])
+    try:
+        sid = m.spawn("审查模块", max_steps=1, max_tool_calls=5)["child_run_id"]
+        record = m.wait([sid], 2)["agents"][0]
+        assert record["status"] == "budget_exhausted"
+        assert record["resumable"] is True
+
+        second = m.resume(sid, "继续", max_steps=3, max_tool_calls=5)["child_run_id"]
+        assert second != sid
+        assert m.wait([second], 2)["agents"][0]["status"] == "succeeded"
+        assert m.snapshot(sid)["continuation_id"] == second
+        assert "PARTIAL_FINDING" in m.snapshot(second)["summary"]
+    finally:
+        m.finish()
+
+
+def test_long_run_children_get_scaled_default_budget(tmp_path):
+    """长任务父级把剩余预算按份额分给子级，而不是沿用交互模式的 24/32 小上限。"""
+    from app.agent.agent_manager import CHILD_LONG_RUN_MAX_STEPS, CHILD_LONG_RUN_MAX_TOOL_CALLS
+
+    m = manager(tmp_path)
+    try:
+        m.enable_long_run(10_000, 10_000, 3600)
+        sid = m.spawn("审查模块")["child_run_id"]
+        spec = m.children[sid].spec
+        assert spec.max_steps == CHILD_LONG_RUN_MAX_STEPS
+        assert spec.max_tool_calls == CHILD_LONG_RUN_MAX_TOOL_CALLS
+    finally:
+        m.finish()

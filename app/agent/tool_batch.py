@@ -23,9 +23,10 @@ def signature(call):
 
 
 class ToolCallBatch:
-    def __init__(self, tools, calls, *, cancel=None, denied=None, seen=None, on_start=None):
+    def __init__(self, tools, calls, *, cancel=None, denied=None, seen=None, on_start=None, allowed=None):
         self.tools, self.calls, self.cancel = tools, calls, cancel
         self.denied = denied if denied is not None else set()
+        self.allowed = allowed
         self.seen = seen if seen is not None else set()
         self.on_start = on_start or (lambda call: None)
         self.announced = set()
@@ -49,6 +50,7 @@ class ToolCallBatch:
     def eligible(self, call):
         tool = self.tools.get(call.name)
         return (tool is not None and getattr(tool, "parallel_safe", False) and tool.risk == "read"
+                and (self.allowed is None or call.name in self.allowed)
                 and getattr(self.tools, "parallel_allowed", lambda name, args: True)(call.name, call.arguments)
                 and call.name not in self.denied
                 and not tool.validate_arguments(call.arguments)
@@ -148,6 +150,8 @@ class ToolCallBatch:
 
     def execute(self, call, *, approved_action=None, cancel=None):
         cancel = cancel if cancel is not None else self.cancel
+        if self.allowed is not None and call.name not in self.allowed:
+            return "[denied] 本轮不允许使用该工具。", False
         if call.id in self.futures:
             return self._get(call)
         capacity = min(self.limit, getattr(self.tools, "parallel_capacity", lambda: self.limit)())

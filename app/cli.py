@@ -14,7 +14,6 @@
 from __future__ import annotations
 
 import argparse
-import json
 import os
 import platform
 import re
@@ -56,7 +55,7 @@ from app.agent.events import RunEvent
 from app.agent import events as run_events
 from app.agent.planner import Planner
 from app.agent.profiles import load_agent_profiles
-from app.agent.runtime import AgentSession, TurnEvent, build_system_prompt
+from app.agent.runtime import AgentSession, TurnEvent, build_system_prompt, format_record_time
 from app.agent.session_router import SessionRouter
 from app.agent.service import RuntimeService
 from app.agent.tasks import TaskStore
@@ -75,7 +74,7 @@ from app.tools.rtk_builtin import BuiltinRTK, format_status as format_rtk_status
 from app.tools.registry import ToolRegistry
 from app.util import markdown as md
 from app.util.redact import format_exception, format_traceback
-from app.util.text import display_width as _display_width, strip_ansi as _strip_ansi
+from app.util.text import strip_ansi as _strip_ansi, wrap_styled
 from app.version import __version__, version_text
 
 
@@ -88,16 +87,9 @@ def _term_width(default: int = 80) -> int:
     return cols if cols > 0 else default
 
 
-def _count_visual_lines(text: str, term_width: int) -> int:
-    """按终端宽度计算文本占用的实际屏幕行数（考虑 \\n 与软换行）。"""
-    if not text:
-        return 0
-    lines = text.rstrip("\n").split("\n") if text else []
-    n = 0
-    for line in lines:
-        w = _display_width(line)
-        n += max(1, (w + term_width - 1) // term_width) if w else 1
-    return n
+def _wrapped_line_rows(line: str, term_width: int) -> int:
+    """一行文本软换行后占用的屏幕行数；即使是空行也占一行。"""
+    return len(wrap_styled(line, term_width))
 
 
 def _fmt_tokens(n: int) -> str:
@@ -617,8 +609,7 @@ class _Spinner:
         """流式打印思考(推理)过程,用暗色与正式答案区分。
 
         复用 on_text 的"擦 footer → append → 重画 footer"机制,但把每段增量包进
-        dim 颜色码。_line_buf 里存的是带色码的字符串;footer 擦除靠 _display_width
-        (已剥 ANSI)算宽度,所以色码不会让上移行数算错。
+        dim 颜色码。_line_buf 里存的是带色码的字符串；计算软换行时色码不占列。
         """
         if not delta:
             return
@@ -719,8 +710,7 @@ class _Spinner:
         frame = _SPINNER_FRAMES[self._frame_idx % len(_SPINNER_FRAMES)]
         spinner_line = f"  {frame} {self.label}… ({self._fmt_status()})"
         sys.stdout.write(spinner_line)
-        w = _display_width(spinner_line)
-        self._footer_rows = max(1, (w + term_width - 1) // term_width)
+        self._footer_rows = _wrapped_line_rows(spinner_line, term_width)
 
     def _erase_footer(self) -> None:
         """擦掉 footer,并把光标复原到正文尾行末尾,准备继续 append。
@@ -736,10 +726,7 @@ class _Spinner:
         if self._footer_rows <= 0:
             return
         term_width = _term_width()
-        lb_rows = 0
-        if self._line_buf:
-            w = _display_width(self._line_buf)
-            lb_rows = max(1, (w + term_width - 1) // term_width)
+        lb_rows = _wrapped_line_rows(self._line_buf, term_width) if self._line_buf else 0
         up = lb_rows + self._footer_rows - 1
         sys.stdout.write("\r")
         if up > 0:
@@ -855,17 +842,6 @@ def _make_progress(task_store=None):
 
 # 兼容旧调用:模块顶层仍提供一个无 task_store 的默认 _progress
 _progress = _make_progress(None)
-
-
-def _fmt(data: dict, max_len: int = 200) -> str:
-    """格式化工具输入为 JSON，超长时截断"""
-    try:
-        s = json.dumps(data, ensure_ascii=False)
-        if len(s) > max_len:
-            return s[:max_len] + "...}"
-        return s
-    except (TypeError, ValueError):
-        return repr(data)
 
 
 def _resolve_ws_path(path_str: str):
@@ -1160,6 +1136,8 @@ def _print_run_event(ev: RunEvent, panel_state: dict | None = None) -> None:
         run_events.PLAN_CREATED, run_events.PLAN_UPDATED, run_events.TASK_UPDATED,
     }:
         return  # 子 run 不渲染为父任务完成面板。
+    if kind == run_events.CONTEXT_PLAN:
+        return  # 请求计划按需通过 /context 查看。
     _finish_tool_preview(ev)
     if _LIVE_INPUT is not None and kind in {run_events.SUBAGENT_STARTED, run_events.SUBAGENT_COMPLETED}:
         _LIVE_INPUT.composer.update_subagent(ev.payload)
@@ -1469,16 +1447,51 @@ def _handle_context_command(session: AgentSession, line: str) -> str:
     """处理 /context 命令族(§7.3 的 CLI 入口)。
 
       /context                      显示预算 + recent window + summary 状态
+      /context last                 查看最近一次 context_plan
+      /context stats                统计最近 context_plan
       /context compact              立即压缩当前会话的可压缩历史
-      /context summary              查看当前生效的压缩摘要
       /context disable-auto-compact 禁用本会话自动压缩
       /context enable-auto-compact  重新启用本会话自动压缩
     """
+    parts = line.split(maxsplit=1)
+    sub = parts[1].strip().lower() if len(parts) > 1 else ""
+
+    if sub == "last":
+        records = getattr(session, "context_plan_records", [])
+        if not records:
+            return "还没有 context_plan 记录。发送一轮请求后再查看。"
+        record = records[-1]
+        return (
+            f"作用域     : {record.get('scope', '')}（{record.get('reason', '')}）\n"
+            f"计划项数   : {record.get('source_items', 0)} → {record.get('planned_items', 0)}\n"
+            f"本地估算   : ~{record.get('estimated_input_tokens', 0)} tokens\n"
+            f"投影       : {record.get('projection', 'none')}\n"
+            f"前缀哈希   : {record.get('prefix_hash', '')}\n"
+            f"时间       : {format_record_time(record.get('created_at'))}"
+        )
+
+    if sub == "stats":
+        records = getattr(session, "context_plan_records", [])
+        if not records:
+            return "还没有 context_plan 记录。发送一轮请求后再查看。"
+        total = len(records)
+        counts = {"full": 0, "isolated": 0, "other": 0}
+        estimated = 0
+        for record in records:
+            scope = str(record.get("scope", ""))
+            counts[scope if scope in counts else "other"] += 1
+            estimated += int(record.get("estimated_input_tokens", 0) or 0)
+        legacy = f"旧作用域记录 : {counts['other']}\n" if counts["other"] else ""
+        return (
+            f"Direct 计划数 : {total}\n"
+            f"作用域     : full {counts['full']} / isolated {counts['isolated']}\n"
+            f"{legacy}"
+            f"平均估算   : ~{estimated // total} tokens"
+        )
+
     ctx = getattr(session, "context_manager", None)
     if ctx is None:
-        return "本会话未启用上下文预算(legacy 路径无压缩)。"
-    parts = line.split(maxsplit=1)
-    sub = parts[1].strip() if len(parts) > 1 else ""
+        return "本会话未启用上下文压缩。落盘记录可用 /context last 或 /context stats 查看。"
 
     if sub == "":
         rep = ctx.report(
@@ -1525,18 +1538,6 @@ def _handle_context_command(session: AgentSession, line: str) -> str:
             return "未执行 Responses 原生压缩：" + (reason or "没有可压缩的历史。")
         return "未压缩(没有可安全压缩的历史,或摘要生成失败)。"
 
-    if sub == "summary":
-        s = ctx.last_summary
-        if s is None:
-            return "当前没有生效的压缩摘要。历史还短或尚未触发压缩。"
-        rng = s.source_message_range
-        return (
-            f"摘要范围   : 原始消息 [{rng[0]}, {rng[1]})  "
-            f"压缩模型 {s.compression_model_profile or '(默认)'}\n"
-            f"token      : 压缩前 ~{s.token_count_before} → 摘要 ~{s.token_count_after}\n"
-            f"───\n{s.to_message_text()}"
-        )
-
     if sub == "disable-auto-compact":
         ctx.auto_compact = False
         return "已禁用本会话自动压缩。仍可用 /context compact 手动压缩。"
@@ -1545,7 +1546,7 @@ def _handle_context_command(session: AgentSession, line: str) -> str:
         ctx.auto_compact = True
         return "已启用本会话自动压缩。"
 
-    return ("未知子命令: {0}。可用: compact / summary / "
+    return ("未知子命令: {0}。可用: last / stats / compact / "
             "disable-auto-compact / enable-auto-compact").format(sub)
 
 
@@ -2316,6 +2317,12 @@ def _build_session(auto_approve: bool, profile: str | None) -> RuntimeService:
         # 附加 agent_profile 供 CLI prompt 显示用(非 AgentSession 核心属性)
         sess.agent_profile = agent_profile
         sess.session_id = session_id
+        sess.recovery_sink = lambda record: storage.save_turn_recovery(record)
+        sess.recovery_checkpoint_sink = storage.checkpoint_turn_recovery
+        sess.recovery_status_sink = storage.mark_turn_recovery
+        sess.recovery_records = storage.load_turn_recoveries(session_id)
+        sess.context_plan_sink = lambda record: storage.save_turn_context_plan(record)
+        sess.context_plan_records = storage.load_turn_context_plans(session_id)
         from app.tools.builtin.view_image import make_view_image_tool
         reg.register(make_view_image_tool(session_id, lambda: bool(getattr(sess.llm, "supports_vision", False))))
         from app.agent.user_questions import prompt_questions
@@ -2489,9 +2496,9 @@ _SLASH_COMMANDS = {
     "/attachments": "查看或清空待发送图片",
     "/version": "显示当前 AgentLab 版本",
     "/reset": "清空当前会话的消息和任务",
-    "/resume": "继续上一轮未完成/失败的任务",
+    "/resume": "继续暂停的任务，或指定终端 ID 续接进程",
     "/session": "管理多 Agent 会话",
-    "/context": "查看上下文预算 / 手动压缩 / 摘要",
+    "/context": "查看上下文预算 / 手动压缩",
     "/goal": "定义 Loop Engineering 目标",
     "/loop": "启动/查看/停止 Loop",
     "/model": "查看和切换模型配置",
@@ -2513,8 +2520,9 @@ _SESSION_SUBCOMMANDS = {
 }
 # /context 子命令 → 说明
 _CONTEXT_SUBCOMMANDS = {
+    "last": "查看最近一次 context_plan",
+    "stats": "统计最近 context_plan 的作用域与估算",
     "compact": "立即压缩当前会话的可压缩历史",
-    "summary": "查看当前生效的压缩摘要",
     "disable-auto-compact": "禁用本会话的自动压缩",
     "enable-auto-compact": "重新启用本会话的自动压缩",
 }
@@ -3476,6 +3484,15 @@ def _repl(router: RuntimeService) -> int:
             # /resume:继续上一轮未完成的任务(失败任务重置为 pending 重试)。
             # 可带补充说明(/resume <提示>),否则用默认继续指令。
             if line == "/resume" or line.startswith("/resume "):
+                recovery = getattr(session, "latest_recovery", lambda: None)()
+                if recovery:
+                    try:
+                        run_chat(session, line[len("/resume"):].strip() or "继续", resume=True, images=images)
+                    except Exception as exc:
+                        print(f"  !! {format_exception(exc)}\n", file=sys.stderr)
+                        continue
+                    _print_stats(session)
+                    continue
                 store = getattr(session, "task_store", None)
                 pending_processes = getattr(session, "pending_terminal_sessions", {})
                 if (store is None or store.is_empty()) and not pending_processes:

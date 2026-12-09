@@ -294,14 +294,13 @@ python -m app --profile local_qwen3_14b     # 临时切换 profile,不改 .env
 | `/attachments clear-session` | 经审批清理当前 Session 的全部历史图片和磁盘附件，保留文本对话 |
 | `/version` | 显示当前运行的 AgentLab 版本 |
 | `/reset` | 清空当前会话的消息和任务 |
-| `/resume [目标或进程 ID]` | 继续上一轮未完成的任务（失败任务重置为 pending），或指定本会话中待退出的进程继续轮询；进程续接不跨 AgentLab 重启 |
+| `/resume [补充说明或进程 ID]` | 优先继续保存的恢复点；指定本会话的进程 ID 时续接该进程。进程续接不跨 AgentLab 重启 |
 | `/model` | 列出所有配置的模型（同 `/model list`） |
 | `/model list` | 列出所有配置的模型，标记当前使用的模型 |
 | `/model current` | 显示当前模型的详细配置和使用统计 |
 | `/model switch <profile>` | 切换到指定模型（新建 session 时生效） |
-| `/context` | 显示上下文预算 + recent window + 压缩摘要状态 |
+| `/context` | 显示上下文预算 + 压缩摘要状态 |
 | `/context compact` | 立即压缩当前会话的可压缩历史 |
-| `/context summary` | 查看当前生效的压缩摘要 |
 | `/context disable-auto-compact` / `enable-auto-compact` | 关闭 / 开启本会话自动压缩 |
 | `/session` | 显示当前 session 信息 |
 | `/session list` | 列出所有活跃 session |
@@ -314,6 +313,8 @@ python -m app --profile local_qwen3_14b     # 临时切换 profile,不改 .env
 | `exit` / `quit` / Ctrl-D | 退出 |
 
 不同 session 的消息历史、任务清单互相隔离，切换时不串。
+
+对暂停任务的普通消息会保留恢复点。要在同一会话里替换原任务，请用「新任务：」开头。恢复时的暂存操作在 `workspace` 沙箱模式下需要单独审批，`read-only` 模式会拒绝更新暂存区。
 
 要实际运行测试，可直接输入「请运行测试」。命令仍遵循当前审批策略；一旦调用命令工具，AgentLab 会检查实际的进程状态和退出码，不依赖请求是否包含特定关键词。
 

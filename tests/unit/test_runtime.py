@@ -41,7 +41,7 @@ from tests.support.runtime import FakeRouter, _echo_tool, _registry_with, _resp_
 
 
 @pytest.mark.parametrize("provider", ["openai", "openai_chatgpt", "anthropic", "openai_compatible", "ollama"])
-def test_read_only_followup_shortens_wire_history_without_changing_original(provider):
+def test_read_only_followup_keeps_wire_history_below_compaction_threshold(provider):
     from functools import wraps
 
     from app.agent.context import ContextManager
@@ -81,7 +81,6 @@ def test_read_only_followup_shortens_wire_history_without_changing_original(prov
         history.append({"type": "reasoning", "id": "rs_old", "encrypted_content": "opaque"})
     fmt = {"anthropic": AnthropicAdapter, "openai_compatible": OpenAICompatibleAdapter,
            "ollama": OpenAICompatibleAdapter}.get(provider, OpenAIAdapter)
-    base = len(history)
     for i in range(20):
         if provider == "anthropic":
             call = {"role": "assistant", "content": [{"type": "tool_use", "id": str(i), "name": "read_file", "input": {}}]}
@@ -97,11 +96,7 @@ def test_read_only_followup_shortens_wire_history_without_changing_original(prov
     assert session.chat("继续，请你告诉我索引何时写入") == "索引在封存后写入"
     assert len(model.calls) == 2
     first, second = model.calls
-    assert first[:base + 1] == history[:base + 1]
-    assert len(str(first[base + 1])) < len(str(history[base + 1]))
-    assert "已节选" in str(first[base + 1])
-    assert first[base + 1] == second[base + 1]
-    assert first[len(history) - 1] == history[-1]
+    assert first[:len(history)] == second[:len(history)] == history
     assert session.messages[:len(history)] == history
     if provider == "openai_chatgpt":
         assert definitions_in(first) == definitions_in(second) == definitions_in(session.messages)

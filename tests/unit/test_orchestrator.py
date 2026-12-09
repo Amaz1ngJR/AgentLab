@@ -15,7 +15,7 @@ from app.agent.cancel import CancelToken, Cancelled
 from app.agent.events import RunEvent
 from app.agent.executor import Executor
 from app.agent.orchestrator import Orchestrator
-from app.agent.planner import Planner, _extract_json, _parse_tasks
+from app.agent.planner import Planner, _extract_json
 from app.agent.replanner import Replanner
 from app.agent.tasks import (
     BLOCKED,
@@ -193,16 +193,19 @@ def test_extract_json_handles_fenced_and_prose():
     assert _extract_json("no json here") is None
 
 
-def test_parse_tasks_skips_invalid_and_dedupes_ids():
+def test_planner_skips_invalid_tasks_and_keeps_first_duplicate_id():
     obj = {"tasks": [
         {"id": "t1", "content": "a"},
         {"content": ""},          # 空 content 跳过
         "not a dict",              # 非对象跳过
-        {"id": "t1", "content": "b"},  # id 撞车 -> 重新编号
+        {"id": "t1", "content": "b"},  # 重复 id 不替换首项
+        {"id": "t2", "content": "c", "dependencies": ["t1"]},
     ]}
-    tasks = _parse_tasks(obj)
-    assert [t.content for t in tasks] == ["a", "b"]
-    assert len(set(t.id for t in tasks)) == 2  # id 唯一
+    router = FakeRouter([_resp_text(json.dumps(obj))])
+    plan = Planner(router).create_plan("整理任务")
+    assert [(t.id, t.content, t.dependencies) for t in plan.tasks] == [
+        ("t1", "a", []), ("t2", "c", ["t1"]),
+    ]
 
 
 # ── Executor 单元 ──────────────────────────────────────────────────────────────

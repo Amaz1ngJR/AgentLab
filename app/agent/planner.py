@@ -67,29 +67,6 @@ class TaskPlan:
     execution_plan: ExecutionPlan | None = None
 
 
-def _parse_tasks(obj: dict) -> list[Task]:
-    """把 {"tasks": [...]} 解析成 Task 列表。非法项跳过;全非法则返回空。"""
-    raw = obj.get("tasks")
-    if not isinstance(raw, list):
-        return []
-    tasks: list[Task] = []
-    seen: set[str] = set()
-    for i, item in enumerate(raw):
-        if not isinstance(item, dict):
-            continue
-        content = str(item.get("content") or "").strip()
-        if not content:
-            continue
-        tid = str(item.get("id") or f"t{i + 1}").strip() or f"t{i + 1}"
-        if tid in seen:  # id 撞车就重新编号,保证唯一
-            tid = f"t{i + 1}"
-        seen.add(tid)
-        deps_raw = item.get("dependencies") or []
-        deps = [str(d) for d in deps_raw] if isinstance(deps_raw, list) else []
-        tasks.append(Task(id=tid, content=content, status=PENDING, dependencies=deps))
-    return tasks
-
-
 class Planner:
     """用模型把目标拆成 TaskPlan;失败时退化为单任务。"""
 
@@ -143,14 +120,11 @@ class Planner:
                 tasks = [item.task for item in execution_plan.tasks] if not errors else []
             else:
                 self.last_diagnostics = ["Planner 未返回有效 JSON 计划，已退化为主 Agent 单任务"]
-                errors = []
                 tasks = []
         except Cancelled:
             raise
         except Exception as exc:
             self.last_diagnostics = [f"规划失败，已退化为单任务: {type(exc).__name__}: {exc}"]
-            execution_plan = None
-            errors = []
             tasks = []
         if not tasks:
             # 兜底只改变计划粒度，不能截断用户目标中的约束。
