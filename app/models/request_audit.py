@@ -294,19 +294,28 @@ def audited_request(method):
     return invoke
 
 
-def record_usage(usage, *, provider, response=None):
-    if _attempt.get() is None:
-        return
+def request_usage_fields(usage, *, provider):
     from app.models.cache_usage import cache_usage
+
     cache = cache_usage(usage, provider=provider)
     compatible = provider == "compatible"
-    record_attempt(
-        response_id=getattr(response, "id", None),
-        actual_model=getattr(response, "model", None),
+    details = getattr(usage, "completion_tokens_details" if compatible else "output_tokens_details", None)
+    return dict(
         input_tokens=getattr(usage, "prompt_tokens" if compatible else "input_tokens", None),
         output_tokens=getattr(usage, "completion_tokens" if compatible else "output_tokens", None),
         cached_tokens=cache.get("cache_read_input_tokens"),
         cache_creation_input_tokens=cache.get("cache_creation_input_tokens"),
+        reasoning_tokens=getattr(details, "reasoning_tokens", None),
+    )
+
+
+def record_usage(usage, *, provider, response=None):
+    if _attempt.get() is None:
+        return
+    record_attempt(
+        response_id=getattr(response, "id", None),
+        actual_model=getattr(response, "model", None),
+        **request_usage_fields(usage, provider=provider),
     )
 
 

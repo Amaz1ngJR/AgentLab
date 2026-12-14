@@ -261,6 +261,8 @@ def test_narrow_composer_keeps_activity_and_shortcuts_visible(auto_enabled, stat
         prompt = PromptSession(input=pipe, output=NarrowOutput())
         view = configure_composer(prompt)
         view.mode = lambda: auto_enabled
+        profile = "crs_gpt"
+        view.active_profile = lambda: profile
         view.running = True
         view.activity = "正在执行测试"
         view.update_subagent({"subagent_id": "parent-abcdef", "task_preview": "检查缓存"})
@@ -278,11 +280,17 @@ def test_narrow_composer_keeps_activity_and_shortcuts_visible(auto_enabled, stat
         prompt.app.after_render += record
         assert prompt.prompt(view.message("❯ "), bottom_toolbar=view.hints) == "exit"
 
+        profile = "llm_gpt"
+        view.running = False
+        idle_toolbar = "".join(text for _, text in view.hints())
+
     assert any("正在执行测试" in row for row in rows)
     assert any("Enter 补充 · Esc 停止" in row for row in rows)
     assert any("Ctrl+O 查看最近输出" in row for row in rows)
     assert any(f"Ctrl+A 自动执行{state}" in row for row in rows)
     assert any("↳ 执行中 #abcdef  检查缓存" in row for row in rows)
+    assert any("ACTIVE_PROFILE=crs_gpt" in row for row in rows)
+    assert "ACTIVE_PROFILE=llm_gpt" in idle_toolbar
 
 
 def test_subagent_lifecycle_updates_the_live_toolbar(monkeypatch):

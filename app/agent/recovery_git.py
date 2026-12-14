@@ -132,6 +132,69 @@ def _file_state(root: Path, name: str) -> list[str | int] | None:
     raise ValueError("unsupported file type")
 
 
+def _submodule_state(root: Path, name: str, index: list[str]) -> dict:
+    if len(index) != 1:
+        raise ValueError("unmerged submodule")
+    _, mode, commit, stage = index[0].split()
+    if mode != "160000" or stage != "0":
+        raise ValueError("unmerged submodule")
+
+    path = root / name
+    if not path.parent.resolve().is_relative_to(root):
+        raise ValueError("submodule resolves outside Git root")
+    try:
+        path_mode = path.lstat().st_mode
+    except FileNotFoundError:
+        return {"index": commit, "state": "missing"}
+    if not stat.S_ISDIR(path_mode):
+        raise ValueError("expected a submodule directory")
+
+    def run(*args: str) -> bytes:
+        result = _git(path, "--no-optional-locks", *args)
+        if result.returncode != 0:
+            raise ValueError("unable to read submodule Git state")
+        return result.stdout
+
+    marker = path / ".git"
+    try:
+        marker_mode = marker.lstat().st_mode
+    except FileNotFoundError:
+        if any(path.iterdir()):
+            raise ValueError("submodule metadata is missing from a nonempty directory")
+        return {"index": commit, "state": "uninitialized"}
+    if not (stat.S_ISREG(marker_mode) or stat.S_ISDIR(marker_mode)):
+        raise ValueError("unsupported submodule Git metadata")
+    top = Path(os.fsdecode(run("rev-parse", "--show-toplevel").removesuffix(b"\n"))).resolve()
+    if top != path.resolve():
+        raise ValueError("submodule is not its own Git worktree")
+
+    head = run("rev-parse", "--verify", "HEAD").strip().decode("ascii")
+    entries = run("ls-files", "--stage", "-v", "-z")
+    for row in entries.rstrip(b"\0").split(b"\0") if entries else ():
+        tag, mode, _, stage = row.partition(b"\t")[0].split()
+        if mode == b"160000" or tag != b"H" or stage != b"0":
+            raise ValueError("unsupported nested, hidden or unmerged submodule index entry")
+
+    def content_digest(*args: str) -> str:
+        names = [os.fsdecode(file) for file in run(*args).split(b"\0") if file]
+        states = {name: _file_state(path, name) for name in names}
+        return hashlib.sha256(json.dumps(states, sort_keys=True).encode()).hexdigest()
+
+    # The index captures staged content. Hash the actual bytes of dirty and
+    # untracked files so two edits with the same Git status cannot compare equal.
+    return {
+        "index": commit,
+        "state": "initialized",
+        "head": head,
+        "index_sha256": hashlib.sha256(entries).hexdigest(),
+        "status_sha256": hashlib.sha256(
+            run("status", "--porcelain=v2", "-z", "--untracked-files=no", "--ignore-submodules=none")
+        ).hexdigest(),
+        "worktree_sha256": content_digest("diff", "--name-only", "--no-renames", "--no-ext-diff", "-z"),
+        "untracked_sha256": content_digest("ls-files", "--others", "--exclude-standard", "-z"),
+    }
+
+
 def workspace_fingerprint() -> dict:
     root = workspace_root().resolve()
     unreadable = False
@@ -189,8 +252,16 @@ def workspace_fingerprint() -> dict:
                 index_blobs[path] = blob
     dirty = names(run("diff", "--name-only", "--no-renames", "-z"))
     untracked = names(run("ls-files", "--others", "--exclude-standard", "-z"))
+    gitlinks = {path: entries for path, entries in index_inventory.items()
+                if any(entry.split()[1:2] == ["160000"] for entry in entries)}
+    submodules = {}
+    for path, entries in gitlinks.items():
+        try:
+            submodules[path] = _submodule_state(root, path, entries)
+        except (OSError, ValueError, subprocess.TimeoutExpired):
+            unreadable = True
     worktree_entries = {}
-    for name in set(dirty) | set(untracked):
+    for name in (set(dirty) | set(untracked)) - gitlinks.keys():
         try:
             worktree_entries[name] = _file_state(root, name)
         except (OSError, ValueError):
@@ -203,6 +274,7 @@ def workspace_fingerprint() -> dict:
         "index_inventory": index_inventory,
         "index_inventory_sha256": digest(json.dumps(index_inventory, sort_keys=True)),
         "worktree_entries": worktree_entries,
+        "submodules": submodules,
         "untracked_blobs": {name: state[0] for name in untracked if (state := worktree_entries.get(name))},
         "unreadable": unreadable,
     }
@@ -234,12 +306,17 @@ def recovery_write_scope(
             else:
                 paths = [(workspace / Path(args["path"]).expanduser()).resolve()]
             files = frozenset(_workspace_file(str(path), workspace, root, workspace) for path in paths)
-            return RecoveryScope(worktree=files), ""
-        if name == "shell":
-            return _git_write_scope(args, protected, root, workspace), ""
+            scope = RecoveryScope(worktree=files)
+        elif name == "shell":
+            scope = _git_write_scope(args, protected, root, workspace)
+        else:
+            return RecoveryScope(), "恢复期间仅允许可核对路径的写入。请用文件工具或 shell 的精确 Git 写入命令。"
+        modules = {module.casefold() for module in fingerprint.get("submodules", {})}
+        if any(Path(path.casefold()).is_relative_to(module) for path in scope.paths for module in modules):
+            raise ValueError("恢复期间不允许写入或暂存子模块。")
+        return scope, ""
     except (KeyError, OSError, SyntaxError, ValueError, subprocess.TimeoutExpired, ToolExecutionError) as exc:
         return RecoveryScope(), f"恢复期间拒绝写入：{exc}"
-    return RecoveryScope(), "恢复期间仅允许可核对路径的写入。请用文件工具或 shell 的精确 Git 写入命令。"
 
 
 def _patch_source_paths(patch: bytes, root: Path, workspace: Path) -> set[str]:
@@ -318,7 +395,7 @@ def checkpoint_matches_scope(
     before: dict, after: dict, scope: RecoveryScope, before_files: dict, expected_writes: dict,
     expected_index: dict | None,
 ) -> bool:
-    if after.get("unreadable") or any(before.get(key) != after.get(key) for key in ("head", "branch", "root")):
+    if after.get("unreadable") or any(before.get(key) != after.get(key) for key in ("head", "branch", "root", "submodules")):
         return False
     for key, allowed in (("index_entries", scope.index), ("index_inventory", scope.index),
                          ("worktree_entries", scope.paths)):

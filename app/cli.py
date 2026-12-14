@@ -1443,6 +1443,34 @@ def _handle_tools_command(session: AgentSession | None, line: str) -> str:
     return "\n".join(lines)
 
 
+def _format_usage_summary(rows: list[dict]) -> str:
+    from app.agent.usage import TOKEN_LABELS
+
+    if not rows:
+        return "当前会话没有已记录的模型请求。"
+    sources = {"actual": "实际模型", "requested": "请求模型，实际未知", "unknown": "模型未知"}
+    purposes = {"main": "主调用", "context_compaction": "上下文压缩"}
+    phases = {"initial": "首次", "retry": "重试", "unknown": "尝试次数未知"}
+    lines = ["当前会话用量（按已记录的请求尝试统计，含重试）："]
+    for row in rows:
+        count = row["requests"]
+        values = []
+        for name, label in TOKEN_LABELS.items():
+            counter = row["tokens"][name]
+            reported = counter["reported"]
+            value = "未知" if not reported else f"{counter['total']:,}"
+            if 0 < reported < count:
+                value += f"（部分，{reported}/{count}）"
+            values.append(f"{label} {value}")
+        lines.append(
+            f"{row['provider']} / {row['model']}（{sources[row['model_source']]}） · "
+            f"{purposes.get(row['purpose'], row['purpose'])} · {phases[row['phase']]} · {count} 次："
+            + " / ".join(values)
+        )
+    lines.append("输入、输出和明细采用各供应商口径，不可直接相加。费用：未知（未配置费率）。")
+    return "\n".join(lines)
+
+
 def _handle_context_command(session: AgentSession, line: str) -> str:
     """处理 /context 命令族(§7.3 的 CLI 入口)。
 
@@ -2065,7 +2093,28 @@ def _session_resume_summary(messages: list[dict], limit: int) -> tuple[str, str]
     return detail, ""
 
 
-def _build_session(auto_approve: bool, profile: str | None) -> RuntimeService:
+def _open_history_details(session: AgentSession) -> list[str]:
+    messages = list(session.messages)
+    limit = getattr(session.llm, "context_size", 0) or 0
+    detail, warning = _session_resume_summary(messages, limit)
+    if any(message.get("_agentlab_summary") for message in messages):
+        detail += "（含压缩摘要）"
+    recovery = session.latest_recovery()
+    summary = session.task_store.summary()
+    can_resume = recovery or session.pending_terminal_sessions or any(
+        summary.get(status) for status in ("pending", "failed", "blocked", "in_progress")
+    )
+    hint = "有未完成任务；输入 /resume 才会继续。" if can_resume else "没有可继续的任务。"
+    return [part for part in (detail, hint, warning) if part]
+
+
+def _build_session(
+    auto_approve: bool,
+    profile: str | None,
+    *,
+    session_id: str | None = None,
+    new_session: bool = False,
+) -> RuntimeService:
     cfg = load_config(profile_name=profile)
     if cfg.provider == "anthropic" and not (cfg.auth_token or cfg.api_key):
         print("未找到 ANTHROPIC_AUTH_TOKEN / ANTHROPIC_API_KEY。\n请在 .env 或 ~/.claude/settings.json 中配置后重试。", file=sys.stderr)
@@ -2394,20 +2443,27 @@ def _build_session(auto_approve: bool, profile: str | None) -> RuntimeService:
     )
 
     service = RuntimeService(router, approval_broker=approval_broker)
-    # 启动:有未归档历史 session 就恢复最近一个,否则新建(避免每次启动堆积空会话)
     start_agent = default_profile_id if default_profile_id in agent_profiles else None
-    sid, resumed = service.resume_or_new(agent_id=start_agent)
+    try:
+        if session_id is not None:
+            if not service.switch_session(session_id):
+                print(f"当前工作区找不到会话: {session_id}", file=sys.stderr)
+                raise SystemExit(2)
+            sid, opened = session_id, True
+        elif new_session:
+            sid, opened = service.new_session(agent_id=start_agent), False
+        else:
+            # 默认仍打开最近的非空会话；只加载历史，不执行任务。
+            sid, opened = service.resume_or_new(agent_id=start_agent)
+    except BaseException:
+        service.close()
+        raise
     row = storage.get_session(sid)
     title = row["title"] if row else ""
-    if resumed:
-        session = service.current
-        messages = list(session.messages) if session is not None else []
-        limit = (getattr(session.llm, "context_size", 0) or 0) if session is not None else 0
-        detail, warning = _session_resume_summary(messages, limit)
-        _print_init(f"会话     : 恢复 {sid}  ({title})  {detail} "
-                    f"— /session new 开新会话, /session list 看全部\n")
-        if warning:
-            _print_init(f"{warning}\n")
+    if opened:
+        _print_init(f"会话     : 已打开 {sid}  ({title})，未执行任务。")
+        for detail in _open_history_details(service.current):
+            _print_init(detail)
     else:
         _print_init(f"会话     : 新建 {sid}  ({title})\n")
     return service
@@ -2499,6 +2555,7 @@ _SLASH_COMMANDS = {
     "/resume": "继续暂停的任务，或指定终端 ID 续接进程",
     "/session": "管理多 Agent 会话",
     "/context": "查看上下文预算 / 手动压缩",
+    "/usage": "查看当前会话按模型、用途和重试归因的用量",
     "/goal": "定义 Loop Engineering 目标",
     "/loop": "启动/查看/停止 Loop",
     "/model": "查看和切换模型配置",
@@ -2513,7 +2570,8 @@ _SESSION_SUBCOMMANDS = {
     "list": "列出所有活跃 session",
     "agents": "列出可用的 Agent",
     "new": "新建并切换到一个 Agent 会话",
-    "switch": "切换到已有 session",
+    "open": "打开历史会话，不继续任务",
+    "switch": "同 /session open",
     "rename": "重命名当前 session",
     "archive": "归档当前 session(软删除,可恢复)",
     "delete": "彻底删除 session 及消息(不可恢复)",
@@ -2556,8 +2614,8 @@ class _SlashCompleter(Completer):
 
     三级补全:
       1. `/` / `/se…`           → 顶层命令(/reset, /session)
-      2. `/session ` + 子命令前缀 → list/agents/new/switch/rename/archive
-      3. `/session switch ` + 前缀 → 已有 session id(从 router 实时取)
+      2. `/session ` + 子命令前缀 → list/agents/new/open/rename/archive
+      3. `/session open ` + 前缀 → 已有 session id(从 router 实时取)
          `/session new ` + 前缀    → 可用 agent id
     普通文本(不以 / 开头)不补全,不打扰正常对话输入。
     """
@@ -2678,10 +2736,10 @@ class _SlashCompleter(Completer):
                     yield Completion(sub, start_position=-len(prefix), display_meta=desc)
             return
 
-        # ── 第三级:switch/delete <session_id> / new <agent_id> 的参数 ──
+        # ── 第三级:open/switch/delete <session_id> / new <agent_id> 的参数 ──
         sub = parts[1]
         arg_prefix = parts[2] if (len(parts) >= 3 and not text.endswith(" ")) else ""
-        if sub in ("switch", "delete"):
+        if sub in ("open", "switch", "delete"):
             for row in self._router.list_sessions():
                 if row["id"].startswith(arg_prefix):
                     yield Completion(row["id"], start_position=-len(arg_prefix),
@@ -3186,6 +3244,15 @@ def _repl(router: RuntimeService) -> int:
     if sys.stdin.isatty() and sys.stdout.isatty():
         composer = configure_composer(pt_session)
         composer.mode = lambda: bool(router.current and router.current.auto_execute_enabled)
+
+        def active_profile():
+            session = router.current
+            if session is not None:
+                llm = getattr(session, "llm", None)
+                return getattr(llm, "profile_name", None) or "未知"
+            return os.getenv("ACTIVE_PROFILE") or "未设置"
+
+        composer.active_profile = active_profile
         recent_outputs = deque(maxlen=40)
         output_lock = threading.Lock()
         output_number = 0
@@ -3381,6 +3448,8 @@ def _repl(router: RuntimeService) -> int:
                     pending_clipboard["images"].clear()
                 if out is not None:
                     print(out)
+                    if out.startswith("已打开会话:"):
+                        print("\n".join(_open_history_details(router.current)))
                 continue
 
             session = router.current
@@ -3431,8 +3500,16 @@ def _repl(router: RuntimeService) -> int:
                 print("(history cleared)")
                 continue
 
+            if line == "/usage" or line.startswith("/usage "):
+                print(_format_usage_summary(router.current_usage_summary()) if line == "/usage" else "用法: /usage")
+                continue
+
             if line == "/context" or line.startswith("/context "):
-                print(_handle_context_command(session, line))
+                if line.split() == ["/context", "compact"]:
+                    with router.observe_current_model_requests():
+                        print(_handle_context_command(session, line))
+                else:
+                    print(_handle_context_command(session, line))
                 continue
 
             # /model 命令:查看和切换模型配置
@@ -3625,6 +3702,10 @@ def main(argv: list[str] | None = None) -> int:
     )
     parser.add_argument("-y", "--yes", action="store_true", help="自动放行所有工具调用")
     parser.add_argument("--profile", help="使用 config/models.yaml 中的指定 profile")
+    session_selection = parser.add_mutually_exclusive_group()
+    session_selection.add_argument("--session", metavar="ID", help="打开指定历史会话，不继续任务")
+    session_selection.add_argument("--last-session", action="store_true", help="打开最近会话（默认），没有历史则新建")
+    session_selection.add_argument("--new-session", action="store_true", help="新建会话，不加载历史")
     parser.add_argument(
         "-w",
         "--workspace",
@@ -3640,7 +3721,12 @@ def main(argv: list[str] | None = None) -> int:
         os.environ["WORKSPACE_ROOT"] = str(args.workspace)
 
     try:
-        router = _build_session(auto_approve=args.yes, profile=args.profile)
+        session_options = {}
+        if args.session is not None:
+            session_options["session_id"] = args.session
+        elif args.new_session:
+            session_options["new_session"] = True
+        router = _build_session(auto_approve=args.yes, profile=args.profile, **session_options)
 
         try:
             if args.prompt:

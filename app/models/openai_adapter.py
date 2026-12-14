@@ -257,9 +257,6 @@ class OpenAIAdapter:
 
     def _base_params(self, messages: list[dict], temperature: Optional[float],
                      system: Optional[str]) -> dict[str, Any]:
-        # Responses API 通过 instructions 顶级字段传 system,比塞进 input 更清晰
-        # (语义和 Anthropic 的 system 参数一致)
-
         # 转换后统一修复工具调用配对。旧会话可能因中断或旧版持久化
         # 损坏而缺少 output；上下文切分也可能留下孤立 output。
         cleaned_input = _repair_responses_tool_pairs(
@@ -271,7 +268,14 @@ class OpenAIAdapter:
             "input": cleaned_input,
             "temperature": self._cfg.temperature if temperature is None else temperature,
         }
-        if system:
+        if system and self.model.startswith("gpt-6.2-"):
+            # GPT-6.2 processes top-level instructions after the cacheable input.
+            cleaned_input.insert(0, {
+                "type": "message",
+                "role": "developer",
+                "content": [{"type": "input_text", "text": system}],
+            })
+        elif system:
             params["instructions"] = system
         if self._cfg.top_p is not None:
             params["top_p"] = self._cfg.top_p

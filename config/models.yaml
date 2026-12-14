@@ -26,31 +26,6 @@ models:
       temperature: 0.6
       context_size: 8192
 
-
-  # ── 云端模型（Anthropic Claude）──────────────────────────────────────────────
-  # 凭据从环境变量读取，不写在这里。
-  # 走自建代理时设置 ANTHROPIC_AUTH_TOKEN + ANTHROPIC_BASE_URL；
-  # 直连官方时设置 ANTHROPIC_API_KEY。
-  cloud_claude:
-    provider: anthropic
-    model: claude-fable-5-2
-    auth_token_env: ANTHROPIC_AUTH_TOKEN
-    api_key_env: ANTHROPIC_API_KEY
-    base_url_env: ANTHROPIC_BASE_URL
-    capabilities: [chat, tools, vision]
-    params:
-      # Anthropic prompt caching 默认开启；交互式会话把稳定断点缓存 1 小时，
-      # 避免用户停顿超过 5 分钟时每轮全量重写前缀。
-      prompt_cache_ttl: 1h
-      # 显式开启（默认也是开启），便于和两个 OpenAI 网关的配置对照。
-      prompt_cache_enabled: true
-      temperature: 0.2
-      # 单轮输出上限。Claude 的扩展思考内容与正文共用这份预算，4096 会在
-      # 推理未结束时被截断（stop_reason=max_tokens），正文/工具调用都拿不到。
-      # 可用 LLM_MAX_TOKENS 临时覆盖。
-      max_tokens: 32768
-      context_size: 1000000
-
   # ── 硅基流动 SiliconFlow（OpenAI 兼容）────────────────────────────────────────
   # 协议同 OpenAI Chat Completions，走 openai_compatible adapter，无需改代码。
   # base URL 与 Key 放 .env：SILICONFLOW_BASE_URL / SILICONFLOW_API_KEY。
@@ -64,32 +39,10 @@ models:
     params:
       temperature: 0.2
 
-  # ── CRS 网关 GPT 模型（gpt-6.2-astra）────────────────────────────────────────
-  # 使用内部 CRS 网关，采用 OpenAI Responses API 格式。
-  # base URL 与 Key 放 .env：CRS_OAI_URL / CRS_OAI_KEY。
-  crs_gpt:
-    provider: openai
-    model: gpt-6.2-astra
-    base_url_env: CRS_OAI_URL
-    api_key_env: CRS_OAI_KEY
-    capabilities: [chat, tools, vision, responses_lite]
-    params:
-      temperature: 0.2
-      context_size: 1000000
-      # none、minimal、low、medium、high、xhigh、max 均请求成功。
-      # 中文可理解为：无、最小、低、中、高、极高、最高。
-      # high < xhigh < max；强度越高通常延迟和 token 消耗越大。
-      # OpenAI Responses API 会映射为 reasoning={effort: <值>}；
-      # 可用 LLM_REASONING_EFFORT 临时覆盖。网关或模型升级后支持范围可能变化。
-      reasoning_effort: high
-      # 发送稳定的 prompt_cache_key，提升网关多副本间的缓存亲和性。
-      # 若网关不支持，router 会在 400 unsupported 时自动去掉并重试。
-      prompt_cache_enabled: true
-
   # ── LLM 网关（OpenAI Responses API）─────────────────────────────────────────
-  # 先按 crs_gpt 的配置新建独立 profile，方便后续单独调整模型与参数。
   # base URL 与 Key 放 .env：LLM_AI_BASE_URL / LLM_AI_KEY。
-  llm_ai:
+  # 同一网关另有 Anthropic Messages 协议的 llm_claude profile，两者共用凭据。
+  llm_gpt:
     provider: openai
     model: gpt-6.2-astra
     base_url_env: LLM_AI_BASE_URL
@@ -102,3 +55,22 @@ models:
       # 发送稳定的 prompt_cache_key，提升网关多副本间的缓存亲和性。
       # 若网关不支持，router 会在 400 unsupported 时自动去掉并重试。
       prompt_cache_enabled: true
+
+  # ── LLM 网关（Anthropic Messages API）───────────────────────────────────────
+  # 与 llm_gpt 是同一网关的另一种协议，共用 LLM_AI_BASE_URL / LLM_AI_KEY；
+  # Key 以 Bearer 方式发送（与 OpenAI 协议一致）。
+  # 注意：Anthropic SDK 会在 base URL 后拼接 /v1/messages。若网关路径不同，
+  # 给本 profile 单独配 base_url_env（或改成带路径的专用变量）即可。
+  llm_claude:
+    provider: anthropic
+    model: claude-fable-5-2
+    auth_token_env: LLM_AI_KEY
+    base_url_env: LLM_AI_BASE_URL
+    capabilities: [chat, tools, vision]
+    params:
+      # LLM 网关的稳定断点使用 5 分钟缓存。
+      prompt_cache_ttl: 5m
+      prompt_cache_enabled: true
+      temperature: 0.2
+      max_tokens: 32768
+      context_size: 1000000

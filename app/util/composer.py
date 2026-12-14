@@ -94,6 +94,7 @@ class ComposerLayout:
         self.prompt = prompt
         self.status = "Ready · 等待输入"
         self.mode = lambda: False
+        self.active_profile = lambda: None
         self.running = False
         self.started = None
         self.cancelled = False
@@ -287,8 +288,14 @@ class ComposerLayout:
         fragments = [("class:composer.rule", "─" * width + "\n"),
                      ("class:composer.hint", action)]
         used = display_width(action)
-        for style, hint in (("class:composer.hint", "Ctrl+O 查看最近输出"),
-                            ("class:composer.mode", f"Ctrl+A {state}")):
+        hints = [("class:composer.hint", "Ctrl+O 查看最近输出"),
+                 ("class:composer.mode", f"Ctrl+A {state}")]
+        profile = self.active_profile()
+        if profile:
+            hints.append(("class:composer.hint", "\n".join(
+                wrap_display_line(f"ACTIVE_PROFILE={profile}", width)
+            )))
+        for style, hint in hints:
             hint_width = display_width(hint)
             if used + 3 + hint_width <= width:
                 fragments.append(("class:composer.hint", " · "))

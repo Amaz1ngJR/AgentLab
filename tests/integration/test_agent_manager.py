@@ -128,6 +128,27 @@ def test_off_rejects_tool_even_if_replayed(tmp_path):
     m.finish()
 
 
+@pytest.mark.parametrize("continuation_only", [False, True])
+def test_auto_execute_expands_budget_without_changing_tool_schemas(tmp_path, continuation_only):
+    m = manager(tmp_path, model_rounds=4, tool_calls=5, timeout=10)
+    tools = DelegationRegistry(registry(), m, continuation_only=continuation_only)
+    session = AgentSession(m.llm, tools, auto_max_steps=20,
+                           auto_max_tool_calls=30, auto_timeout_seconds=60)
+    try:
+        before = tools.schemas()
+        session.enable_auto_execute()
+        assert (m.task_rounds, m.tool_limit, m.timeout) == (20, 30, 60)
+        assert tools.schemas() == before
+        assert DelegationRegistry(registry(), m, continuation_only=continuation_only).schemas() == before
+        if not continuation_only:
+            result, error = tools.execute("spawn_agent", {"instruction": "check", "timeout_seconds": 61})
+            assert error and "exceeds the parent timeout" in result
+            result, error = tools.execute("spawn_agent", {"instruction": "check", "max_steps": 21})
+            assert error and "invalid child budget" in result
+    finally:
+        m.finish()
+
+
 @pytest.mark.parametrize("args", [None, {"sid": [], "checks": ["true"]}])
 def test_invalid_integration_arguments_are_reported_undelivered(tmp_path, args):
     m = manager(tmp_path)

@@ -95,6 +95,61 @@ def test_ordinary_direct_preserves_long_history_without_an_override(prompt):
     assert session.messages[627]["content"] == prompt
 
 
+@pytest.mark.parametrize("over_budget", [False, True])
+def test_full_direct_without_manager_checks_budget_without_trimming_history(over_budget):
+    session, llm = _session(responses=[])
+    llm.context_size = 1024
+    session.base_system_prompt = ""
+    history = [{"role": "user", "content": "earlier evidence " * (400 if over_budget else 3)}]
+    session.messages = list(history)
+
+    result = session.chat("解释启动命令")
+
+    assert session._turn_scope.scope is TurnContextScope.FULL
+    assert session.messages[:1] == history
+    if over_budget:
+        assert llm.calls == []
+        assert "预算" in result
+        assert session.last_run_status == "blocked"
+        assert session.latest_recovery() is None
+    else:
+        assert llm.calls[0][:1] == history
+
+
+def test_full_direct_without_manager_saves_recovery_when_a_write_crosses_budget(tmp_path):
+    import subprocess
+    from dataclasses import replace
+
+    from app.config.loader import use_workspace_root
+    from app.tools.builtin.files import WRITE_FILE
+
+    subprocess.run(["git", "init", "-q"], cwd=tmp_path, check=True)
+    write = ToolCall("write", "write_file", {"path": "note.txt", "content": "staged evidence"})
+    session, llm = _session(responses=[ModelResponse("", [write], {}, [])])
+    del session._workspace_fingerprint
+    llm.context_size = 1024
+    session.messages = []
+    session.base_system_prompt = ""
+    session.tools = ToolRegistry()
+
+    def write_with_long_output(args):
+        WRITE_FILE.executor(args)
+        return "write result " * 400
+
+    session.tools.register(replace(WRITE_FILE, executor=write_with_long_output))
+    with use_workspace_root(tmp_path):
+        result = session.chat("写入 note.txt")
+
+    assert session._turn_scope.scope is TurnContextScope.FULL
+    assert len(llm.calls) == 1
+    assert (tmp_path / "note.txt").read_text() == "staged evidence"
+    assert "恢复记录" in result
+    assert session.last_run_status == "budget_exhausted"
+    recovery = session.latest_recovery()
+    assert recovery["completed_steps"][0]["tool"] == "write_file"
+    assert "note.txt" in recovery["workspace_fingerprint"]["untracked_blobs"]
+
+
 def test_commit_message_sends_no_main_history():
     tool_call = ToolCall(id="c1", name="shell", arguments={"command": "git status"})
     session, llm = _session(responses=[
@@ -341,6 +396,102 @@ def test_recovery_detects_changed_content_at_same_untracked_path(tmp_path):
         assert session.verify_recovery(recovery)["ready"]
         path.write_text("other", encoding="utf-8")
         assert session.verify_recovery(recovery)["reason"] == "untracked_changed"
+
+
+@pytest.fixture
+def local_submodule(tmp_path):
+    import subprocess
+
+    def git(cwd, *args):
+        return subprocess.run(
+            ["git", "-c", "user.name=Test", "-c", "user.email=test@example.invalid",
+             "-c", "commit.gpgsign=false", *args],
+            cwd=cwd, check=True, capture_output=True, text=True,
+        ).stdout.strip()
+
+    source, parent = tmp_path / "source", tmp_path / "parent"
+    for repo in (source, parent):
+        repo.mkdir()
+        git(repo, "init", "-q")
+    (source / "tracked.txt").write_text("original")
+    git(source, "add", "tracked.txt")
+    git(source, "commit", "-qm", "initial")
+    git(parent, "-c", "protocol.file.allow=always", "submodule", "add", str(source), "module")
+    git(parent, "commit", "-qm", "add module")
+    return parent, parent / "module", git
+
+
+@pytest.mark.parametrize("change", ["unchanged", "worktree", "ignored_worktree", "index", "untracked"])
+def test_resume_compares_submodule_content(local_submodule, change):
+    from app.agent.recovery_git import RecoveryScope, checkpoint_matches_scope, recovery_snapshot
+    from app.config.loader import use_workspace_root
+
+    parent, module, git = local_submodule
+    target = module / ("extra.txt" if change == "untracked" else "tracked.txt")
+    target.write_text("A")
+    if change == "ignored_worktree":
+        git(parent, "config", "submodule.module.ignore", "all")
+    if change == "index":
+        git(module, "add", target.name)
+    head = git(module, "rev-parse", "HEAD")
+    check = ToolCall("check", "shell", {"command": "git status --short"})
+    session, llm = _session(responses=[
+        ModelResponse("", [check], {}, []), ModelResponse("完成", [], {}, []),
+    ])
+    del session._workspace_fingerprint
+    with use_workspace_root(parent):
+        before = session._workspace_fingerprint()
+        session.recovery_records = [{
+            "status": "suspended", "task_text": "整理暂存区",
+            "workspace_fingerprint": recovery_snapshot(before),
+        }]
+        assert not before["unreadable"]
+        if change != "unchanged":
+            target.write_text("B")
+        if change == "index":
+            git(module, "add", target.name)
+        assert git(module, "rev-parse", "HEAD") == head
+        after = session._workspace_fingerprint()
+        assert not after["unreadable"]
+        assert checkpoint_matches_scope(before, after, RecoveryScope(), {}, {}, {}) == (change == "unchanged")
+        session.chat("继续", resume=True)
+
+    if change == "unchanged":
+        assert session.last_run_status == "completed"
+        assert llm.calls
+    else:
+        assert session.last_run_error == "recovery_conflict: submodule_changed"
+        assert llm.calls == []
+
+
+def test_submodule_uninitialized_missing_and_unreadable_are_distinct(local_submodule):
+    from app.agent.recovery_git import recovery_snapshot, recovery_write_scope, workspace_fingerprint
+    from app.config.loader import use_workspace_root
+
+    parent, module, git = local_submodule
+    session, _ = _session(responses=[])
+    git(parent, "submodule", "deinit", "--", "module")
+    with use_workspace_root(parent):
+        uninitialized = workspace_fingerprint()
+        assert not uninitialized["unreadable"]
+        assert uninitialized["submodules"]["module"]["state"] == "uninitialized"
+        snapshot = recovery_snapshot(uninitialized)
+        legacy = {key: value for key, value in snapshot.items() if key != "submodules"}
+        assert session.verify_recovery({"workspace_fingerprint": legacy}, current=uninitialized)["reason"] == "submodule_changed"
+        scope, denial = recovery_write_scope("write_file", {"path": "module/file"}, set(), snapshot)
+        assert denial and not scope.writes
+
+        module.rmdir()
+        missing = workspace_fingerprint()
+        assert not missing["unreadable"]
+        assert missing["submodules"]["module"]["state"] == "missing"
+        assert not session.verify_recovery({"workspace_fingerprint": snapshot}, current=missing)["ready"]
+
+        module.mkdir()
+        (module / ".git").write_text("gitdir: missing-metadata")
+        unreadable = workspace_fingerprint()
+        assert unreadable["unreadable"]
+        assert session.verify_recovery({"workspace_fingerprint": snapshot}, current=unreadable)["reason"] == "git_state_unavailable"
 
 
 @pytest.mark.parametrize("exit_code", [0, 1])

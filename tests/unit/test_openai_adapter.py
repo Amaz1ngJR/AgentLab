@@ -41,7 +41,8 @@ def _cfg() -> LLMConfig:
 
 
 @pytest.mark.parametrize("lite", [False, True])
-def test_responses_lite_reasoning_context_is_provider_opt_in(lite):
+@pytest.mark.parametrize("model", ["gpt-5", "gpt-6.2-astra"])
+def test_responses_request_preserves_cacheable_instructions_and_reasoning_context(lite, model):
     import json
 
     import httpx
@@ -63,17 +64,36 @@ def test_responses_lite_reasoning_context_is_provider_opt_in(lite):
         return httpx.Response(200, json={"output": []})
 
     cfg = _cfg()
+    cfg.model = model
     cfg.reasoning_effort = "high"
     cfg.capabilities = ["responses_lite"] if lite else []
     client = OpenAI(api_key=cfg.api_key, http_client=httpx.Client(transport=httpx.MockTransport(handle)))
     with client, patch("openai.OpenAI", return_value=client):
         adapter = OpenAIAdapter(cfg)
         adapter.chat([])
-        adapter.create_message([], reasoning_effort_override="medium", _use_raw_stream=True)
+        messages = [{"role": "user", "content": "First request"}]
+        adapter.create_message(messages, system="Reusable system prompt",
+                               reasoning_effort_override="medium", _use_raw_stream=True)
+        adapter.create_message([*messages, {"role": "user", "content": "Follow-up"}],
+                               system="Reusable system prompt",
+                               reasoning_effort_override="medium", _use_raw_stream=True)
     context = {"context": "all_turns"} if lite else {}
     assert [body["reasoning"] for body in bodies] == [
-        {"effort": "high", **context}, {"effort": "medium", **context},
+        {"effort": "high", **context}, {"effort": "medium", **context}, {"effort": "medium", **context},
     ]
+    first, second = bodies[1:]
+    assert second["input"][:-1] == first["input"]
+    assert messages == [{"role": "user", "content": "First request"}]
+    if model == "gpt-6.2-astra":
+        for body in (first, second):
+            assert "instructions" not in body
+            assert body["input"][0] == {
+                "type": "message", "role": "developer",
+                "content": [{"type": "input_text", "text": "Reusable system prompt"}],
+            }
+    else:
+        assert first["instructions"] == second["instructions"] == "Reusable system prompt"
+        assert first["input"][0]["role"] == "user"
 
 
 def _output_text_part(text: str) -> MagicMock:

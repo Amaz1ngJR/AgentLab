@@ -9,7 +9,8 @@
 #
 # model_profile:
 #   对应 config/models.yaml 中定义的模型 profile，例如：
-#   - cloud_claude（Anthropic Claude）
+#   - llm_claude（Anthropic Messages）
+#   - llm_gpt（OpenAI Responses）
 #   - local_qwen3_14b（本地 Qwen3 14B，快速响应）
 #   - siliconflow（硅基流动，多种云端模型）
 #   - codex（ChatGPT OAuth）
@@ -67,7 +68,7 @@ agents:
   # 默认通用助手：显式要求时才委派
   default:
     name: 默认助手
-    model_profile: cloud_claude
+    model_profile: llm_claude
     memory_policy: none
     orchestrate: true
     mode: auto
@@ -82,7 +83,7 @@ agents:
   # 代码助手——专注于代码审查、重构和测试
   coder:
     name: 代码助手
-    model_profile: cloud_claude
+    model_profile: llm_claude
     system_prompt: |
       你是一个专注于代码质量的助手。工作原则：
       1. 优先用搜索工具定位相关代码，精读后再修改
@@ -123,7 +124,7 @@ agents:
   # 研究助手——擅长信息检索和分析
   researcher:
     name: 研究助手
-    model_profile: cloud_claude
+    model_profile: llm_claude
     system_prompt: |
       你是一个研究助手。工作流程：
       1. 先阅读项目相关文档和代码，理解背景

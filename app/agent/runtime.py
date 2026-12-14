@@ -479,9 +479,6 @@ class AgentSession:
         manager = delegated_manager(self.tools)
         if manager is not None:
             manager.enable_long_run(self.auto_max_steps, self.auto_max_tool_calls, self.auto_timeout_seconds)
-            if manager.allowed:
-                for tool in manager.tool_descriptors():
-                    self.tools.register(tool)
             if self._orch is not None:
                 self._orch._auto_execute_requested = True
                 self._orch._max_steps = manager.model_limit
@@ -887,6 +884,9 @@ class AgentSession:
         if expected.get("unreadable") or current.get("unreadable"):
             return {"ready": False, "reason": "git_state_unavailable",
                     "message": "无法核对暂停时或当前的 Git 状态，已停止自动恢复。"}
+        if expected.get("submodules", {}) != current.get("submodules", {}):
+            return {"ready": False, "reason": "submodule_changed",
+                    "message": "子模块状态与暂停时不一致，或暂停时未记录，已停止自动恢复。"}
         if (expected.get("untracked_blobs") or {}) != (current.get("untracked_blobs") or {}):
             return {"ready": False, "reason": "untracked_changed",
                     "message": "未跟踪文件的内容或清单无法与暂停时对上，已停止自动恢复。"}
@@ -1555,6 +1555,7 @@ class AgentSession:
                 estimated = None
                 if isolated:
                     self._assert_isolated_outbound(request_messages)
+                if isolated or self.context_manager is None:
                     estimated = self._estimate_request_tokens(request_messages, tools)
                     budget = (self.context_manager.budget if self.context_manager is not None
                               else ContextBudget.from_llm(request_llm))
@@ -1568,7 +1569,7 @@ class AgentSession:
                         self.last_run_status = "blocked"
                         self.last_run_error = f"context_budget_rejected: {budget_decision.phase}"
                         text = ("本轮已达到单笔上下文预算上限，且尚未产生文件或暂存区副作用。"
-                                "请缩小输入、附件或读取范围后重试。")
+                                "请缩小输入、附件或读取范围，或在新会话中重试。")
                         self._emit_turn_event(TurnEvent(kind="text", text=text))
                         return text
                     if budget_decision.exhausted:

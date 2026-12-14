@@ -17,7 +17,9 @@ from app.models.protocol import ModelResponse, ToolCall
 from app.models.provider_retry import _retry_after, _status_code, classify_provider_error
 from app.models.cache_usage import cache_usage
 from app.models.codex_turn import TURN_STATE_HEADER, current_codex_turn
-from app.models.request_audit import ResponsesRequestPrefix, emit_request_event, start_request
+from app.models.request_audit import (
+    ResponsesRequestPrefix, emit_request_event, request_usage_fields, start_request,
+)
 from app.models.token_progress import StreamingTokenProgress
 from app.models.context_window import positive_int
 from app.models.responses_websocket import ResponsesWebSocket
@@ -355,10 +357,11 @@ class ChatGPTAdapter:
             params["reasoning"] = {"effort": effort}
         if stable:
             bindings = tool_bindings(messages, tools)
-            if require_tool and bindings:
+            compacted = any(item.get("type") == "compaction" for item in params["input"])
+            if bindings and (require_tool or compacted):
                 # The gateway validates required mode against top-level tools.
-                # Move only the active definitions on this request, preserving
-                # their wire names and the append-only local history.
+                # It also needs active tools there for automatic calls after
+                # native compaction, even when the full input is replayed.
                 definitions = definitions_in(messages)
                 params["tools"] = [wire_definition(tool, definitions) for tool in tools]
                 inputs = []
@@ -549,9 +552,7 @@ class ChatGPTAdapter:
                     "http_status": http_status,
                     "status": "cancelled" if cancel and cancel.cancelled and outcome != "completed" else outcome,
                     "error_code": error_code,
-                    "input_tokens": getattr(response_usage, "input_tokens", None),
-                    "output_tokens": getattr(response_usage, "output_tokens", None),
-                    "cached_tokens": cache_usage(response_usage, provider="openai").get("cache_read_input_tokens"),
+                    **request_usage_fields(response_usage, provider="openai"),
                 })
         if cancel:
             cancel.raise_if_cancelled()

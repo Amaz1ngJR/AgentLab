@@ -372,7 +372,31 @@ def test_handle_command_switch(tmp_path):
     r.new("coder")
     out = r.handle_command(f"/session switch {s1}")
     assert r.current_id == s1
-    assert "已切换" in out
+    assert "已打开会话" in out and "未执行任务" in out
+
+
+def test_open_history_after_storage_reopen_does_not_execute(tmp_path, monkeypatch):
+    path = tmp_path / "db"
+    storage = Storage(path)
+    router = _make_router(storage, _profiles())
+    sid = router.new("default")
+    history = [{"role": "user", "content": "上次的任务"},
+               {"role": "assistant", "content": "历史摘要", "_agentlab_summary": True}]
+    storage.save_messages(sid, history)
+    storage.close()
+
+    def unexpected_request(*args, **kwargs):
+        pytest.fail("打开会话不应请求模型")
+
+    monkeypatch.setattr(_FakeRouter, "create_message", unexpected_request)
+    storage = Storage(path)
+    try:
+        reopened = _make_router(storage, _profiles())
+        assert "未执行任务" in reopened.handle_command(f"/session open {sid}")
+        assert reopened.current_id == sid
+        assert reopened.current.messages == history
+    finally:
+        storage.close()
 
 
 def test_handle_unknown_subcommand(tmp_path):

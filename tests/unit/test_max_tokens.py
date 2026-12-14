@@ -38,18 +38,16 @@ def test_schema_default_is_generous():
 
 def test_env_overrides_profile(monkeypatch):
     """LLM_MAX_TOKENS 覆盖 profile 里的 max_tokens。"""
-    monkeypatch.setenv("ANTHROPIC_AUTH_TOKEN", "test-token")
-    monkeypatch.delenv("ANTHROPIC_BASE_URL", raising=False)
+    monkeypatch.setattr("app.config.loader.load_dotenv", lambda *args, **kwargs: None)
     monkeypatch.setenv("LLM_MAX_TOKENS", "20000")
-    assert load_config("cloud_claude").max_tokens == 20000
+    assert load_config("llm_claude").max_tokens == 20000
 
 
 def test_profile_param_used_when_env_absent(monkeypatch):
     """env 未设置时取 profile 的 params.max_tokens。"""
-    monkeypatch.setenv("ANTHROPIC_AUTH_TOKEN", "test-token")
-    monkeypatch.delenv("ANTHROPIC_BASE_URL", raising=False)
+    monkeypatch.setattr("app.config.loader.load_dotenv", lambda *args, **kwargs: None)
     monkeypatch.delenv("LLM_MAX_TOKENS", raising=False)
-    assert load_config("cloud_claude").max_tokens == 32768
+    assert load_config("llm_claude").max_tokens == 32768
 
 
 def _patch_anthropic(captured: dict):

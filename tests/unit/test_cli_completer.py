@@ -28,7 +28,7 @@ def test_top_level_slash():
     c = _completer()
     assert set(_complete(c, "/")) == {
         "/paste-image", "/image", "/attachments", "/rtk", "/version", "/reset",
-        "/resume", "/session", "/context", "/goal", "/loop", "/model", "/tools",
+        "/resume", "/session", "/context", "/goal", "/loop", "/model", "/tools", "/usage",
     }
 
 
@@ -61,6 +61,7 @@ def test_switch_completes_session_ids():
 def test_switch_session_id_prefix():
     c = _completer()
     assert _complete(c, "/session switch a") == ["abc12345"]
+    assert _complete(c, "/session open a") == ["abc12345"]
 
 
 def test_new_completes_agent_ids():

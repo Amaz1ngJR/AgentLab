@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import tomllib
 from pathlib import Path
-from unittest.mock import MagicMock
+from unittest.mock import MagicMock, call
 
 import pytest
 
@@ -46,6 +46,24 @@ def test_main_workspace_overrides_environment_before_session_build(
 
     assert cli.main(["--workspace", "target"]) == 0
     router.close.assert_called_once()
+
+
+@pytest.mark.parametrize(("args", "expected"), [
+    (["--session", "aabbccdd"], {"session_id": "aabbccdd"}),
+    (["--new-session"], {"new_session": True}),
+    (["--last-session"], {}),
+])
+def test_main_passes_session_selection_without_resuming(monkeypatch, args, expected):
+    router = MagicMock()
+    build = MagicMock(return_value=router)
+    repl = MagicMock(return_value=0)
+    monkeypatch.setattr(cli, "_build_session", build)
+    monkeypatch.setattr(cli, "_repl", repl)
+
+    assert cli.main(args) == 0
+    build.assert_called_once_with(auto_approve=False, profile=None, **expected)
+    repl.assert_called_once_with(router)
+    assert router.mock_calls == [call.close()]
 
 
 def test_main_rejects_image_without_prompt(monkeypatch):

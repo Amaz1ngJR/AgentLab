@@ -5,7 +5,7 @@ CLI 命令族：
   /session list         - 列出所有活跃 session
   /session agents       - 列出可用 AgentProfile
   /session new [agent_id] [title]  - 创建新 session（并切换进去）
-  /session switch <session_id>     - 切换到已有 session
+  /session open <session_id>       - 打开历史会话，不继续任务（switch 为别名）
   /session rename <title>          - 重命名当前 session
   /session archive                 - 归档当前 session（软删除,数据保留,从列表隐藏）
   /session delete [session_id]     - 彻底删除 session 及其消息（硬删除,不可恢复;留空删当前）
@@ -163,16 +163,15 @@ class SessionRouter:
             ctx.persist_records(lambda record: self._storage.save_context_summary(session_id, record))
 
     def switch(self, session_id: str) -> bool:
-        """切换到已有 session（内存或 SQLite 恢复），返回是否成功。"""
+        """打开当前工作区的历史会话，不执行任务。"""
         if session_id == self.current_id:
             return True
+        row = self._storage.get_session(session_id)
+        if not row or row.get("workspace") != str(workspace_root()):
+            return False
         if self.current_id:
             self._save_session_state_quietly(self.current_id)
         if session_id not in self._sessions:
-            # 尝试从 SQLite 恢复
-            row = self._storage.get_session(session_id)
-            if not row:
-                return False
             profile = self._profiles.get(row["agent_id"])
             if profile is None:
                 profile = AgentProfile(
@@ -394,13 +393,13 @@ class SessionRouter:
             sid = self.new(agent_id=aid, title=title)
             row = self._storage.get_session(sid)
             return f"已创建并切换到新 session: {sid}  ({row['title'] if row else ''})"
-        if sub == "switch":
+        if sub in {"open", "switch"}:
             if not arg:
-                return "用法: /session switch <session_id>"
+                return f"用法: /session {sub} <session_id>"
             if self.switch(arg):
                 row = self._storage.get_session(arg)
-                return f"已切换到: {arg}  ({row['title'] if row else ''})"
-            return f"找不到 session: {arg}"
+                return f"已打开会话: {arg}  ({row['title'] if row else ''})，未执行任务。"
+            return f"当前工作区找不到 session: {arg}"
         if sub == "rename":
             if not arg:
                 return "用法: /session rename <新标题>"
@@ -417,7 +416,7 @@ class SessionRouter:
             if self.delete(target):
                 return f"已彻底删除 session {target}(消息已一并抹除,不可恢复)。"
             return f"找不到 session: {target}"
-        return ("未知子命令: {0}。可用: list / agents / new / switch / "
+        return ("未知子命令: {0}。可用: list / agents / new / open / "
                 "rename / archive / delete").format(sub)
 
     def _cmd_info(self) -> str:

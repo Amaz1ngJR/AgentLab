@@ -7,9 +7,8 @@ from openai import APIStatusError
 
 from app.agent.cancel import Cancelled, close_on_cancel
 from app.models.append_prefix import INSTRUCTION
-from app.models.cache_usage import cache_usage
 from app.models.openai_adapter import _repair_responses_tool_pairs
-from app.models.request_audit import emit_request_event, start_request
+from app.models.request_audit import emit_request_event, request_usage_fields, start_request
 from app.util.redact import redact
 
 
@@ -119,9 +118,7 @@ def _collect_compaction(stream, adapter, audit, cancel):
                 usage = getattr(event.response, "usage", None)
                 audit.update(response_id=getattr(event.response, "id", None),
                              actual_model=getattr(event.response, "model", None),
-                             input_tokens=getattr(usage, "input_tokens", None),
-                             output_tokens=getattr(usage, "output_tokens", None),
-                             cached_tokens=cache_usage(usage, provider="openai").get("cache_read_input_tokens"))
+                             **request_usage_fields(usage, provider="openai"))
             items.update(enumerate(event.response.output or []))
             # Do not install a partial stream, nor a synthetic assistant reply
             # generated for this maintenance request. Only keep the opaque item.

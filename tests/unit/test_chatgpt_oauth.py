@@ -159,7 +159,7 @@ def test_codex_profile_prefers_websocket_unless_disabled(monkeypatch):
     monkeypatch.setattr("app.config.loader.load_dotenv", lambda *args, **kwargs: None)
     monkeypatch.delenv("LLM_CHATGPT_WEBSOCKET", raising=False)
     assert load_config("codex").chatgpt_websocket is True
-    assert load_config("crs_gpt").chatgpt_websocket is False
+    assert load_config("llm_gpt").chatgpt_websocket is False
 
     monkeypatch.setenv("LLM_CHATGPT_WEBSOCKET", "0")
     assert load_config("codex").chatgpt_websocket is False
@@ -179,7 +179,7 @@ def test_auto_compaction_threshold_applies_only_to_oauth_profiles(monkeypatch, t
     assert ContextBudget.from_llm(build_model_router(cfg)).compact_threshold == 450_000
     monkeypatch.setenv("LLM_AUTO_COMPACT_TOKEN_LIMIT", "50000")
     assert load_config("codex").auto_compact_token_limit == 50_000
-    assert load_config("crs_gpt").auto_compact_token_limit is None
+    assert load_config("llm_gpt").auto_compact_token_limit is None
     monkeypatch.setenv("LLM_AUTO_COMPACT_TOKEN_LIMIT", "0")
     assert load_config("codex").auto_compact_token_limit == 0
 
@@ -513,6 +513,16 @@ def test_websocket_replays_tool_definitions_after_compaction(adapter, monkeypatc
 
     def receive():
         payload = json.loads(socket.send_raw.call_args.args[0])
+        if with_compaction:
+            assert [tool["name"] for tool in payload.get("tools", [])] == ["echo"]
+            assert payload["tool_choice"] == {
+                "type": "allowed_tools", "mode": "auto",
+                "tools": [{"type": "function", "name": "echo"}],
+            }
+            assert all(tool["name"] != "echo" for entry in payload["input"]
+                       if entry.get("type") == "additional_tools" for tool in entry["tools"])
+        else:
+            assert "tools" not in payload
         if socket.send_raw.call_count == 1:
             return first
         if with_compaction and "previous_response_id" in payload:
@@ -542,6 +552,7 @@ def test_websocket_replays_tool_definitions_after_compaction(adapter, monkeypatc
         assert "previous_response_id" not in followup
         assert followup["input"][:len(initial["input"])] == initial["input"]
         assert requests[-1]["full_context_reason"] == "compacted_tool_history"
+        assert any(entry.get("type") == "additional_tools" for entry in history)
     else:
         assert followup["previous_response_id"] == "resp_with_tools"
         assert len(followup["input"]) == 1

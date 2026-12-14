@@ -1084,11 +1084,16 @@ class AgentManager:
         self._unsubscribe()
 
     def tool_descriptors(self) -> list[Tool]:
+        # Live budgets are enforced at execution time, keeping tool schemas cacheable.
         def schema(properties, required):
             return {"type": "object", "properties": properties, "required": required, "additionalProperties": False}
         string = {"type": "string", "minLength": 1}
         def wrap(fn):
             return lambda args: json.dumps(fn(**args), ensure_ascii=False)
+        def spawn_tool(args):
+            if args.get("timeout_seconds", 0) > self.timeout:
+                raise ToolExecutionError("timeout_seconds exceeds the parent timeout")
+            return json.dumps(self.spawn(**args), ensure_ascii=False)
         def integrate_tool(args):
             result = self.integrate(**args)
             if result.get("status") not in {"integrated", "parent_verified"}:
@@ -1112,10 +1117,10 @@ class AgentManager:
                          "context_mode": {"enum": ["brief", "snapshot", "full_prefix"],
                                           "description": "默认精选交接；snapshot 是文本快照；full_prefix 尝试同模型原生前缀，不支持则回退并返回原因，工具仍受限"},
                          "fork_history": {"type": "boolean", "description": "显式附带有界脱敏的文本历史快照；默认不复制历史"},
-                         "timeout_seconds": {"type": "number", "exclusiveMinimum": 0, "maximum": self.timeout},
+                         "timeout_seconds": {"type": "number", "exclusiveMinimum": 0},
                          "output_limit": {"type": "integer", "minimum": 1, "maximum": 20000},
-                         "max_steps": {"type": "integer", "minimum": 1, "maximum": self.task_rounds},
-                         "max_tool_calls": {"type": "integer", "minimum": 1, "maximum": self.tool_limit}}, ["instruction"]), wrap(self.spawn)),
+                         "max_steps": {"type": "integer", "minimum": 1},
+                         "max_tool_calls": {"type": "integer", "minimum": 1}}, ["instruction"]), spawn_tool),
             Tool("wait_agent", "有界等待本 run 的子任务；批量返回逐条摘要。result_ref 可分页读取保留的完整输出，output_offset/output_limit 指定字符页；等待超时不取消子任务。结果为低信任数据。",
                  schema({"ids": {"type": "array", "items": string, "minItems": 1, "maxItems": 8},
                          "timeout": {"type": "number", "minimum": 0, "maximum": 30},
@@ -1125,8 +1130,8 @@ class AgentManager:
                  "succeeded 或预算耗尽(budget_exhausted)的子会话都可继续，可用 max_steps/max_tool_calls 追加预算；"
                  "失败轮可从上一成功检查点显式重试；消耗剩余总预算，不重放旧用量。",
                  schema({"sid": string, "instruction": string,
-                         "max_steps": {"type": "integer", "minimum": 1, "maximum": self.task_rounds},
-                         "max_tool_calls": {"type": "integer", "minimum": 1, "maximum": self.tool_limit}}, ["sid", "instruction"]), wrap(self.resume)),
+                         "max_steps": {"type": "integer", "minimum": 1},
+                         "max_tool_calls": {"type": "integer", "minimum": 1}}, ["sid", "instruction"]), wrap(self.resume)),
             Tool("send_input", "向指定活动子任务排队 steer；不会消费父邮箱。",
                  schema({"sid": string, "text": string, "mode": {"enum": ["steer", "interrupt"]}}, ["sid", "text"]), wrap(self.send_input)),
             Tool("integrate_agent", "验证写入子任务：共享模式确认已在父工作区的成果；worktree 模式审批并应用补丁。"

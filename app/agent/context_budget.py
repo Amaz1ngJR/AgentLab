@@ -54,7 +54,7 @@ def ensure_request_budget(
     side_effects: bool,
     budget: int,
 ) -> RequestBudgetDecision:
-    """Check an isolated request against the model input budget."""
+    """Check a request against the model input budget."""
     if estimated <= budget:
         return RequestBudgetDecision("ok", estimated)
     if side_effects:

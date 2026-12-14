@@ -294,11 +294,12 @@ python -m app --profile local_qwen3_14b     # 临时切换 profile,不改 .env
 | `/attachments clear-session` | 经审批清理当前 Session 的全部历史图片和磁盘附件，保留文本对话 |
 | `/version` | 显示当前运行的 AgentLab 版本 |
 | `/reset` | 清空当前会话的消息和任务 |
-| `/resume [补充说明或进程 ID]` | 优先继续保存的恢复点；指定本会话的进程 ID 时续接该进程。进程续接不跨 AgentLab 重启 |
+| `/resume [补充说明或进程 ID]` | 显式继续当前会话的未完成任务，优先使用保存的恢复点；指定进程 ID 时续接该进程。进程续接不跨 AgentLab 重启 |
 | `/model` | 列出所有配置的模型（同 `/model list`） |
 | `/model list` | 列出所有配置的模型，标记当前使用的模型 |
 | `/model current` | 显示当前模型的详细配置和使用统计 |
 | `/model switch <profile>` | 切换到指定模型（新建 session 时生效） |
+| `/usage` | 查看当前会话按供应商、模型、请求用途和首次/重试归因的用量 |
 | `/context` | 显示上下文预算 + 压缩摘要状态 |
 | `/context compact` | 立即压缩当前会话的可压缩历史 |
 | `/context disable-auto-compact` / `enable-auto-compact` | 关闭 / 开启本会话自动压缩 |
@@ -306,13 +307,17 @@ python -m app --profile local_qwen3_14b     # 临时切换 profile,不改 .env
 | `/session list` | 列出所有活跃 session |
 | `/session agents` | 列出 `config/agents.yaml` 里可用的 Agent |
 | `/session new [agent_id] [标题]` | 新建并切换到一个 Agent 会话 |
-| `/session switch <session_id>` | 切换到已有 session（可从 SQLite 恢复历史） |
+| `/session open <session_id>` | 打开当前工作区的历史会话，不继续任务；`switch` 仍可作为别名 |
 | `/session rename <标题>` | 重命名当前 session |
 | `/session archive` | 归档当前 session（软删除，数据保留、从列表隐藏，可日后 switch 回来） |
 | `/session delete [session_id]` | 彻底删除 session 及其消息（硬删除，不可恢复；留空删当前） |
 | `exit` / `quit` / Ctrl-D | 退出 |
 
 不同 session 的消息历史、任务清单互相隔离，切换时不串。
+
+启动时，`agentlab --last-session` 打开当前工作区最近的会话（默认行为，无历史时新建），`agentlab --session <ID>` 打开指定会话，`agentlab --new-session` 不加载旧历史。打开历史只加载上下文，不会自动继续任务；如需继续，进入会话后输入 `/resume`。
+
+`/usage` 读取当前会话持久化的请求记录，区分主调用、上下文压缩和重试。实际模型未回报时，带标注地显示请求模型。输入、输出、缓存读写和推理 token 分别显示：未回报记作「未知」，只回报部分请求时标出覆盖数，与明确回报 `0` 区分。旧会话没有审计记录的用量无法补算；未配置费率时费用显示为未知。
 
 对暂停任务的普通消息会保留恢复点。要在同一会话里替换原任务，请用「新任务：」开头。恢复时的暂存操作在 `workspace` 沙箱模式下需要单独审批，`read-only` 模式会拒绝更新暂存区。
 
@@ -321,7 +326,7 @@ python -m app --profile local_qwen3_14b     # 临时切换 profile,不改 .env
 ### 图片输入
 
 支持 PNG、JPEG、WEBP 和 GIF，单张最大 5MB、最大 2500 万像素。当前
-`codex`、`cloud_claude` 和 `crs_gpt` profile 声明了 `vision` 能力。
+`codex`、`cloud_claude`、`crs_gpt`、`llm_gpt` 和 `llm_claude` profile 声明了 `vision` 能力。
 自定义视觉模型需在 profile capabilities 中显式加入 `vision`。非视觉 profile 发送图片
 时会明确拒绝，避免图片被静默丢弃。
 
@@ -617,7 +622,8 @@ WORKSPACE_ROOT=/Users/you/some-project
 | `codex` | ChatGPT OAuth + GPT-6.2 Sol | 先运行 `agentlab auth login chatgpt`；`CHATGPT_ACCOUNT` 可选择账号标签 |
 | `cloud_claude` | Anthropic Claude | `ANTHROPIC_BASE_URL` + `ANTHROPIC_AUTH_TOKEN`（或 `ANTHROPIC_API_KEY`） |
 | `crs_gpt` | 内部 CRS 网关 GPT-6.2 Astra | `CRS_OAI_URL` + `CRS_OAI_KEY` |
-| `llm_ai` | LLM 网关（OpenAI Responses） | `LLM_AI_BASE_URL` + `LLM_AI_KEY` |
+| `llm_gpt` | LLM 网关（OpenAI Responses） | `LLM_AI_BASE_URL` + `LLM_AI_KEY` |
+| `llm_claude` | LLM 网关（Anthropic Messages） | `LLM_AI_BASE_URL` + `LLM_AI_KEY` |
 | `siliconflow` | 硅基流动 SiliconFlow（OpenAI 兼容云端） | `SILICONFLOW_BASE_URL` + `SILICONFLOW_API_KEY` |
 | `local_qwen3_14b` | 本机 Ollama + Qwen3 14B | `OLLAMA_BASE_URL`（如 `http://127.0.0.1:11434/v1`；需先 `ollama pull qwen3:14b`） |
 

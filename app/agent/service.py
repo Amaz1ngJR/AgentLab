@@ -460,6 +460,22 @@ class RuntimeService:
             thread_id, after_sequence=after_sequence,
         )
 
+    def current_usage_summary(self) -> list[dict]:
+        from app.agent.usage import summarize_usage
+
+        thread_id = self.current_id
+        return summarize_usage(self.storage(), thread_id) if thread_id else []
+
+    def observe_current_model_requests(self):
+        """Persist maintenance requests made outside a chat turn."""
+        thread_id = self.current_id
+
+        def record(kind, payload):
+            if thread_id:
+                self._publish_protocol(kind=kind, thread_id=thread_id, payload=payload)
+
+        return observe_model_requests(record)
+
     def storage_next_runtime_sequence(self, thread_id: str) -> int:
         return self._protocol_storage().next_runtime_sequence(thread_id)
 
