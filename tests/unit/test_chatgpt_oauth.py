@@ -214,13 +214,51 @@ def test_compaction_uses_reported_prefix_and_only_estimates_new_items(adapter, m
     assert router.active_context_tokens(history, system="changed", tools=None) is None
     assert router.active_context_tokens(history[1:], system="policy", tools=None) is None
 
-    huge = {**historical, "encrypted_content": "a" * 400_000}
+    sizes = [context.estimate([{**historical, "encrypted_content": "a" * n}])
+             for n in (182306, 182307)]
+    assert 33_000 < sizes[0] <= sizes[1] <= sizes[0] + 1
+    huge = {**historical, "encrypted_content": "a" * 600_000}
     assert context.estimate([huge], system="changed") > budget.safe_input_limit
+
+
+def test_prewarm_reuses_handshake_without_submitting_input(adapter, monkeypatch):
+    client = MagicMock()
+    socket = client.responses.connect.return_value.__enter__.return_value
+    monkeypatch.setattr(adapter, "_client", lambda: client)
+    adapter.bind_conversation(cache_key="warm")
+    adapter.prewarm()
+    adapter._warmup.join(timeout=2)
+    socket.send_raw.assert_not_called()
+    socket.recv.return_value = complete([item(type="message", role="assistant",
+        content=[{"type": "output_text", "text": "ok"}])])
+    assert adapter.create_message([{"role": "user", "content": "hello"}]).text == "ok"
+    client.responses.connect.assert_called_once()
+    assert json.loads(socket.send_raw.call_args.args[0])["include"] == ["reasoning.encrypted_content"]
+    adapter.close()
+
+
+def test_explicit_include_rejection_retries_without_optional_field(adapter, monkeypatch):
+    from app.models.router import ModelRouter
+    client = MagicMock()
+    socket = client.responses.connect.return_value.__enter__.return_value
+    monkeypatch.setattr(adapter, "_client", lambda: client)
+    socket.recv.side_effect = [
+        NS(type="error", status=400, error={"code": "unsupported_parameter", "param": "include[0]"}),
+        complete([item(type="message", role="assistant", content=[{"type": "output_text", "text": "ok"}])]),
+    ]
+    router = ModelRouter(adapter, retry_sleep=lambda _: None)
+    router.bind_cache_scope("test")
+    assert router.create_message([{"role": "user", "content": "hello"}]).text == "ok"
+    first, second = [json.loads(call.args[0]) for call in socket.send_raw.call_args_list]
+    assert first.pop("include") == ["reasoning.encrypted_content"]
+    assert first == second
 
 
 def test_bound_oauth_session_uses_http_when_websocket_is_disabled(adapter, monkeypatch):
     adapter._cfg.chatgpt_websocket = False
     adapter.bind_conversation()
+    adapter.prewarm()
+    assert adapter._warmup is None
     message = item(type="message", role="assistant", content=[{"type": "output_text", "text": "done"}])
     client = set_events(adapter, monkeypatch, [complete([message])])
 
@@ -525,11 +563,6 @@ def test_websocket_replays_tool_definitions_after_compaction(adapter, monkeypatc
             assert "tools" not in payload
         if socket.send_raw.call_count == 1:
             return first
-        if with_compaction and "previous_response_id" in payload:
-            return NS(type="error", status=400, error={
-                "code": "invalid_request_error", "param": "tool_choice",
-                "message": "Tool choice 'echo' not found in 'tools' parameter.",
-            })
         return complete([reply])
 
     socket.recv.side_effect = receive
@@ -548,14 +581,10 @@ def test_websocket_replays_tool_definitions_after_compaction(adapter, monkeypatc
 
     initial, followup = [json.loads(call.args[0]) for call in socket.send_raw.call_args_list]
     assert followup["tool_choice"] == initial["tool_choice"]
-    if with_compaction:
-        assert "previous_response_id" not in followup
-        assert followup["input"][:len(initial["input"])] == initial["input"]
-        assert requests[-1]["full_context_reason"] == "compacted_tool_history"
-        assert any(entry.get("type") == "additional_tools" for entry in history)
-    else:
-        assert followup["previous_response_id"] == "resp_with_tools"
-        assert len(followup["input"]) == 1
+    assert followup["previous_response_id"] == "resp_with_tools"
+    assert len(followup["input"]) == 1
+    assert requests[-1]["full_context_reason"] is None
+    assert any(entry.get("type") == "additional_tools" for entry in history)
     assert followup["input"][-1]["type"] == "function_call_output"
     client.responses.create.assert_not_called()
 

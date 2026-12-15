@@ -61,6 +61,24 @@ def test_router_caches_do_not_cross_endpoints_or_credentials():
     assert budget.context_limit_source == "provider"
 
 
+def test_live_oauth_budget_recovers_after_metadata_timeout(monkeypatch):
+    from app.agent.context import ContextManager
+    clock = [0]
+    monkeypatch.setattr("app.models.context_window.time.monotonic", lambda: clock[0])
+    item = adapter()
+    item.provider = "openai_chatgpt"
+    item.fetch_context_size.side_effect = [TimeoutError(), 200_000]
+    router = ModelRouter(item)
+    context = ContextManager(ContextBudget.from_llm(router), Mock())
+    context.bind_context_model(router)
+    assert context.report([])["model_context_limit"] == DEFAULT_CONTEXT_LIMIT
+    clock[0] += 61
+    assert not context.compact_before_model_call([{"role": "user", "content": "字" * 60_000}])
+    assert context.budget.model_context_limit == 200_000
+    assert context.budget.context_limit_source == "provider"
+    assert item.fetch_context_size.call_count == 2
+
+
 def test_unsupported_provider_uses_default_without_sdk_request():
     assert ContextBudget.from_llm(ModelRouter(SimpleNamespace())).context_limit_source == "default"
 

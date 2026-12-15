@@ -646,6 +646,30 @@ def test_question_about_running_is_answered_without_a_reminder(question):
     assert session.last_run_status == "completed"
 
 
+def test_explicit_remote_login_cannot_complete_with_text_only():
+    router = FakeRouter([_resp_text("没有终端工具"), _resp_text("仍没有终端工具")])
+    terminal = Tool("terminal_open", "Start session", {}, lambda args: "unexpected")
+    session = AgentSession(router, _registry_with(terminal), orchestrate=False)
+    result = session.chat("你来使用远程终端登陆然后调接口啊")
+    assert "terminal_open" in router.calls[1][-1]["content"]
+    assert "未取得终端执行记录" in result
+    assert session.last_run_status == "blocked"
+
+
+def test_remote_session_receipt_allows_completion():
+    from app.agent.terminal_execution import record_session_state
+
+    def execute(args):
+        record_session_state("term-1", True)
+        return "connected"
+
+    router = FakeRouter([_resp_tool("call", "terminal_open", {"command": "test"}), _resp_text("已登录")])
+    terminal = Tool("terminal_open", "Start session", {}, execute)
+    session = AgentSession(router, _registry_with(terminal), orchestrate=False)
+    assert session.chat("请你远程登陆测试设备") == "已登录"
+    assert session.last_run_status == "completed"
+
+
 def test_unrecognized_execution_phrasing_needs_no_pattern():
     """措辞识别不追求覆盖：没命中时模型照常执行，结果由工具证据决定。"""
     router = FakeRouter([

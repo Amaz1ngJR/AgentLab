@@ -182,6 +182,40 @@ def _maybe_block_prefix(pending: str) -> bool:
     return stripped[0] in _BLOCK_LEAD_CHARS
 
 
+def _mermaid_diagram(source: str, width: int, base: str) -> str | None:
+    """Fit a complete diagram to the terminal without wrapping its connectors."""
+    if not source.strip() or len(source) > 32_768 or source.count("\n") > 300:
+        return None
+    try:
+        from termaid import render_styled
+
+        colors = {"node": CYAN, "edge": BLUE, "arrow": BOLD + CYAN, "edge_label": CYAN}
+        # Limit layout passes since
+        # the streaming renderer runs while the terminal output lock is held.
+        for padding, gap, label_width in ((2, 2, None), (0, 1, max(6, width // 4))):
+            lines = render_styled(source, padding_x=padding, gap=gap,
+                                  max_label_width=label_width)["lines"]
+            if not lines:
+                return None
+            rows = []
+            for line in lines:
+                if sum(display_width(part["text"]) for part in line) > width:
+                    break
+                chunks = []
+                for part in line:
+                    text = part["text"]
+                    if text.strip():
+                        text = colors.get(part["style"], base) + text + RESET
+                    chunks.append(text)
+                rows.append("".join(chunks))
+            else:
+                return "\n".join(rows)
+    except Exception:
+        # A missing dependency or malformed diagram must not interrupt a turn.
+        return None
+    return None
+
+
 class MarkdownRenderer:
     """按行消费 markdown 增量，产出带 ANSI 的终端文本。
 
@@ -204,6 +238,7 @@ class MarkdownRenderer:
         self._code_lang = ""
         self._lexer = None
         self._table: list[str] = []
+        self._mermaid: list[str] | None = None
 
     # ── 对外 ────────────────────────────────────────────────────────────────
     def feed(self, delta: str) -> str:
@@ -249,6 +284,10 @@ class MarkdownRenderer:
             if rendered is not None:
                 out.append(rendered)
         out.append(self._drain_table())
+        if self._mermaid is not None:
+            self._in_code = False
+            self._code_lang = ""
+            out.append(self._drain_mermaid(complete=False))
         self._at_line_start = True
         return "".join(out)
 
@@ -260,6 +299,11 @@ class MarkdownRenderer:
                 self._in_code = False
                 self._code_lang = ""
                 self._lexer = None
+                if self._mermaid is not None:
+                    return self._drain_mermaid(complete=True)
+                return None
+            if self._mermaid is not None:
+                self._mermaid.append(line)
                 return None
             return self._code_line(line)
 
@@ -269,6 +313,9 @@ class MarkdownRenderer:
                 flushed = self._drain_table()
                 self._in_code = True
                 self._code_lang = match.group(1)
+                if self._code_lang.lower() == "mermaid":
+                    self._mermaid = []
+                    return flushed.rstrip("\n") or None
                 self._lexer = _lexer_for(self._code_lang)
                 if not self._code_lang:
                     return flushed or None
@@ -313,6 +360,16 @@ class MarkdownRenderer:
             return flushed + f"{indent}{self._base}•{RESET}{self._base} {self._inline(body)}"
 
         return flushed + self._inline(line)
+
+    def _drain_mermaid(self, *, complete: bool) -> str:
+        lines = self._mermaid or []
+        self._mermaid = None
+        source = "\n".join(lines)
+        if complete:
+            diagram = _mermaid_diagram(source, self._width_fn() - 1, self._base)
+            if diagram:
+                return diagram
+        return "\n".join([f"{self._base}mermaid{RESET}", *(self.CODE_BAR + line for line in lines)])
 
     def _code_line(self, line: str) -> str:
         try:

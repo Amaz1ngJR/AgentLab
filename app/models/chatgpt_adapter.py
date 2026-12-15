@@ -5,7 +5,7 @@ import copy
 from contextlib import ExitStack, contextmanager, suppress
 import json
 import re
-from threading import Lock
+from threading import Lock, Thread
 
 from app.agent.cancel import close_on_cancel
 from app.auth.chatgpt import RESOURCE, TokenManager
@@ -61,6 +61,7 @@ class ChatGPTError(ProviderStreamError):
 
 class ChatGPTAdapter:
     stream_max_retries = 5  # Codex's default budget per transport.
+    _include_rejected = False
 
     def __init__(self, cfg):
         self._cfg = cfg
@@ -78,6 +79,8 @@ class ChatGPTAdapter:
         self._rejected_reasoning_ids: set[str] = set()
         self._save_rejected_reasoning = None
         self._required_mode_rejected = False
+        self._warmup = None
+        self._preconnected = False
 
     replays_encrypted_reasoning = True
 
@@ -130,7 +133,28 @@ class ChatGPTAdapter:
                 self._websocket.close()
             return True
 
+    def prewarm(self):
+        """Overlap the first WebSocket handshake with interactive input."""
+        if (not self._session_bound or not self._cfg.chatgpt_websocket
+                or self._websocket_unavailable or self._websocket.connection is not None
+                or self._warmup is not None):
+            return
+
+        def connect():
+            with self._transport_lock, suppress(Exception):
+                if self._websocket.connection is None and not self._websocket_unavailable:
+                    self._preconnected = self._websocket.open(
+                        self._client(), min(3, self._cfg.timeout_seconds),
+                        extra_headers=self._conversation_headers(),
+                    )
+
+        self._warmup = Thread(target=connect, name="agentlab-codex-prewarm", daemon=True)
+        self._warmup.start()
+
     def close(self):
+        if self._warmup is not None:
+            self._warmup.join()
+            self._warmup = None
         with self._client_lock:
             try:
                 self._websocket.close()
@@ -238,7 +262,8 @@ class ChatGPTAdapter:
                     self._websocket_unavailable = True
                     self._websocket_fallback_reason = "upgrade_required" if status == 426 else type(exc).__name__
                 else:
-                    if opened:
+                    if opened or self._preconnected:
+                        self._preconnected = False
                         if audit is not None:
                             audit["turn_state_sent"] = has_affinity
                         self._accept_turn_headers(self._websocket.response_headers(), audit)
@@ -351,6 +376,8 @@ class ChatGPTAdapter:
         stable = any(m.get(INSTRUCTION) for m in messages)
         params = dict(model=self.model, input=_repair_responses_tool_pairs(self._input_items(messages)),
                       store=False, stream=True)
+        if not self._include_rejected:
+            params["include"] = ["reasoning.encrypted_content"]
         if system and not stable:
             params["instructions"] = system
         if effort:
@@ -401,6 +428,19 @@ class ChatGPTAdapter:
             except Exception:
                 if audit is not None:
                     audit["reasoning_recovery_persist_failed"] = True
+        return True
+
+    def _unsupported_include(self, status, param, code, audit):
+        if self._include_rejected or status not in (None, 400, 422):
+            return False
+        if code not in {"unsupported_parameter", "unknown_parameter", "invalid_request_error",
+                        "unsupported_value", "invalid_value"}:
+            return False
+        if not isinstance(param, str) or re.split(r"[.\[]", param, maxsplit=1)[0] != "include":
+            return False
+        self._include_rejected = True
+        if audit is not None:
+            audit["reasoning_include_rejected"] = True
         return True
 
     def _degrade_required_mode(self, required, status, param, audit):
@@ -483,6 +523,7 @@ class ChatGPTAdapter:
                             # A successful HTTP handshake does not set the status of a stream error.
                             param = _error_field(error, "param") or _error_field(event, "param")
                             recovered = (self._recover_encrypted_history(code, event_status, params, audit)
+                                         or self._unsupported_include(event_status, param, code, audit)
                                          or self._degrade_required_mode(required, event_status, param, audit))
                             if transport == "websocket" and (recovered or code == "websocket_connection_limit_reached"):
                                 with suppress(Exception):
@@ -530,6 +571,7 @@ class ChatGPTAdapter:
             error_code = code or "admission_denied"
             param = error.get("param") if isinstance(error, dict) else None
             recovered = (self._recover_encrypted_history(error_code, http_status, params, audit)
+                         or self._unsupported_include(http_status, param, error_code, audit)
                          or self._degrade_required_mode(required, http_status, param, audit))
             raise ChatGPTError(error_code, status=exc.status_code,
                                request_id=exc.request_id,

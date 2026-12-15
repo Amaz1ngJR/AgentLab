@@ -83,6 +83,58 @@ def test_code_block_without_language_has_no_label_line():
     assert out.splitlines()[0].strip() == "plain text"
 
 
+def test_mermaid_player_flowchart_streaming_and_feedback():
+    source = """前文
+```mermaid
+flowchart TB
+    UI["用户操作 / Lua 皮肤"]
+    Player["Player<br/>播放控制中心"]
+    Demux["DemuxWorker<br/>解复用线程"]
+    UI -->|播放命令| Player
+    Player -->|启动 / Seek / 停止| Demux
+    Demux --> VPQ["视频包队列"]
+    Demux --> APQ["音频包队列"]
+    VPQ --> VD["视频解码线程"]
+    APQ --> AD["音频解码线程"]
+    VD --> VFQ["视频帧队列"]
+    AD --> AFQ["音频帧队列"]
+    VFQ --> GL["GLRenderer<br/>主线程渲染"]
+    AFQ --> AO["AudioOutput<br/>音频设备"]
+    AO -.->|实际播放时间估算| Sync["AVSync<br/>主时钟"]
+    Sync -.->|同步调度| Player
+    Player -->|等待 / 显示 / 丢帧| GL
+```
+**后文**"""
+    diagram = plain(source, width=80)
+    assert diagram.startswith("前文\n┌") and diagram.endswith("\n后文")
+    assert all(label in diagram for label in ("播放控制中心", "视频解码线程", "音频解码线程",
+                                              "同步调度", "主时钟", "▼", "┄"))
+    assert "flowchart" not in diagram and "<br" not in diagram and "\033" not in diagram
+    assert max(map(display_width, diagram.splitlines())) < 80
+    for chunk in (1, 7, 29):
+        assert strip_ansi(stream(source, width=80, chunk=chunk)) == diagram
+
+
+def test_mermaid_sequence_and_adjacent_fences():
+    source = ("```Mermaid\nsequenceDiagram\nAlice->>Bob: 你好\n```\n"
+              "```python\nprint(1)\n```\n```mermaid\ngraph LR; A-->B\n```")
+    visible = strip_ansi(stream(source, width=80))
+    assert "你好" in visible and "print(1)" in visible
+    assert visible.count("►") == 2 and "sequenceDiagram" not in visible
+    assert md.render(source, color=False) == source
+
+
+def test_mermaid_falls_back_to_source_when_invalid_incomplete_or_too_wide():
+    for body, closing in [("unknownDiagram\n  hello", "```"),
+                          ("flowchart TD\n A-->B", ""),
+                          ("flowchart LR\n A-->B-->C-->D", "```")]:
+        source = f"```mermaid\n{body}\n{closing}"
+        visible = strip_ansi(stream(source, width=8))
+        assert visible.count("mermaid") == 1
+        for line in body.splitlines():
+            assert line in visible
+
+
 def test_table_columns_align_on_wide_characters():
     out = plain(
         "| 算法 | 复杂度 |\n"

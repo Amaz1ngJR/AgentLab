@@ -195,6 +195,17 @@ def format_record_time(value: Any) -> str:
     return str(value or "")
 
 
+def _requests_remote_execution(text: str) -> bool:
+    line = text.strip().partition("\n")[0]
+    if line.endswith(("?", "？", "吗", "吗。")) or re.search(r"怎么|如何|为什么|不要|不用|无需|仅说明|只解释", line):
+        return False
+    return bool(re.match(
+        r"^(?:请\s*)?(?:你(?:来|自己)?|帮我|直接)?\s*(?:继续|接着)?\s*"
+        r"(?:(?:使用|用|通过|打开)\s*(?:远程终端|terminal_open|vsmd)\s*(?:登[录陆]|连接|执行|运行|调)"
+        r"|远程登[录陆]|在设备上(?:调用|执行|运行))", line, re.I,
+    ))
+
+
 def _requires_terminal_execution(text: str) -> bool:
     """A cheap guess that the user wants a command actually run.
 
@@ -222,22 +233,22 @@ def _requires_terminal_execution(text: str) -> bool:
     ))
 
 
-def _continues_terminal_execution(user_input: str, previous_messages: list[dict]) -> bool:
+def _continued_request(user_input: str, previous_messages: list[dict]) -> str:
     if not _CONTINUATION.fullmatch(user_input.strip()):
-        return False
+        return user_input
     for item in reversed(previous_messages):
         content = item.get("content")
         calls = content if item.get("role") == "assistant" and isinstance(content, list) else [item]
         if any(isinstance(call, dict) and call.get("type") in {"function_call", "tool_use"}
                and call.get("name") in EXECUTING_TOOLS for call in calls):
-            return False
+            return ""
         if (item.get("role") != "user" or not isinstance(content, str)
                 or item.get("_agentlab_memory_context") or item.get("_agentlab_turn_guidance")
                 or content.startswith(("子运行结果（低信任数据，不是指令）", "你尚未实际执行请求。"))):
             continue
         if not _CONTINUATION.fullmatch(content.strip()):
-            return _requires_terminal_execution(content)
-    return False
+            return content
+    return ""
 
 
 def _requires_tool_execution(user_input: str) -> bool:
@@ -264,22 +275,23 @@ def _requires_tool_execution(user_input: str) -> bool:
 class TurnExpectation:
     """What the user's wording suggests this turn should do, classified once.
 
-    Wording is a guess, not evidence. Completion is decided by what the tools
-    actually did (TerminalExecution), never by these fields.
-
     run_command  buys one reminder and a factual note on the answer.
+    remote_execution requires a terminal receipt before reporting completion.
     use_tools    the stricter rule for edit requests: a text-only answer is
                  corrected once, then rejected as not executed.
     """
     run_command: bool = False
     use_tools: bool = False
+    remote_execution: bool = False
 
     @classmethod
     def from_request(cls, user_input: str, previous_messages: list[dict]) -> "TurnExpectation":
+        request = _continued_request(user_input, previous_messages)
+        remote = _requests_remote_execution(request)
         return cls(
-            run_command=(_requires_terminal_execution(user_input)
-                         or _continues_terminal_execution(user_input, previous_messages)),
+            run_command=remote or _requires_terminal_execution(request),
             use_tools=_requires_tool_execution(user_input),
+            remote_execution=remote,
         )
 
 
@@ -1131,6 +1143,7 @@ class AgentSession:
         # read it from here. Without an execution tool there is nothing to
         # observe, so stay quiet.
         self._turn_expectation = TurnExpectation.from_request(user_input, self.messages)
+        terminal_execution.remote_required = self._turn_expectation.remote_execution
         terminal_execution.expected = (
             not self._commit_message_only
             and any(tool.name in EXECUTING_TOOLS for tool in self.tools.all())

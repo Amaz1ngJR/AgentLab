@@ -17,6 +17,7 @@ from app.agent.context_budget import (ContextBudget, estimate_active_messages_to
                                       estimate_message_tokens, estimate_tokens)
 from app.agent.context_compaction import ContextCompressor, ContextSummary
 from app.agent.events import RunEvent
+from app.models.context_window import ContextWindow
 from app.models.request_audit import emit_request_event, model_request_purpose
 
 # 压缩时至少保留的最近消息条数:保护最后一条用户请求 + 当前任务的近距上下文。
@@ -53,7 +54,7 @@ class ContextManager:
     def bind_context_model(self, llm) -> None:
         self._context_model = llm
 
-    def _compact_oauth(self, llm, messages, *, system, tools, cancel, estimated):
+    def _compact_oauth(self, llm, messages, *, system, tools, cancel, estimated, force):
         from app.models.append_prefix import INSTRUCTION
         from app.models.chatgpt_compaction import NativeCompactionError
 
@@ -69,6 +70,12 @@ class ContextManager:
             return False
 
         strategy = "responses_native_compaction"
+        audit = {
+            "strategy": strategy, "mode": "manual" if force else "automatic",
+            "token_before": estimated, "token_after": None,
+            "safe_input_limit": self.budget.safe_input_limit,
+            "applied": False, "outcome": "provider_error",
+        }
         self._emit(RunEvent(kind=events.CONTEXT_COMPACTION_STARTED,
                             payload={"token_before": estimated, "strategy": strategy}))
         try:
@@ -80,17 +87,27 @@ class ContextManager:
                 [*output, *reversed(tail)], messages, system=system, tools=tools,
             )
             after = self.estimate(replacement, system=system, tools=tools)
-            if after > self.budget.safe_input_limit or estimated - after < 1:
-                raise NativeCompactionError("原生压缩后的历史仍过大或没有节省足够上下文")
+            audit["token_after"] = after
+            if after > self.budget.safe_input_limit:
+                audit["outcome"] = "budget_exceeded"
+                raise NativeCompactionError(
+                    f"原生压缩后预计输入 {after} token，超过安全预算 {self.budget.safe_input_limit} token"
+                )
+            if after >= estimated:
+                audit["outcome"] = "no_savings"
+                raise NativeCompactionError(f"原生压缩未减少预计输入（压缩前 {estimated}，压缩后 {after} token）")
             if cancel is not None:
                 cancel.raise_if_cancelled()
         except NativeCompactionError as exc:
             self._remember_failure(estimated, str(exc))
+            emit_request_event("context.compaction.finished", audit)
             self._emit(RunEvent(kind=events.CONTEXT_COMPACTION_FAILED, text=str(exc),
-                                payload={"strategy": strategy}))
+                                payload=audit))
             return False
 
         messages[:] = replacement
+        audit.update(applied=True, outcome="completed")
+        emit_request_event("context.compaction.finished", audit)
         self._failed_compaction = None
         self._warned = False
         self.last_summary = None
@@ -117,9 +134,14 @@ class ContextManager:
         escalated_to_window_pressure = (
             failure["input_tokens"] < self.budget.window_compact_threshold <= estimated
         )
+        # At the hard limit the blocked request cannot generate new tool results.
+        model = self._context_model or getattr(self._compressor, "_llm", None)
+        needs_change = (getattr(model, "provider", None) != "openai_chatgpt"
+                        and estimated <= self.budget.safe_input_limit and not changed)
         return {"reason": failure["reason"], "remaining_seconds": remaining,
                 "required_change_tokens": growth, "input_changed": changed,
-                "blocked": (remaining > 0 or not changed) and not escalated_to_window_pressure}
+                "needs_change": needs_change,
+                "blocked": (remaining > 0 or needs_change) and not escalated_to_window_pressure}
 
     # ── 查询 ──────────────────────────────────────────────────────────────────
 
@@ -131,17 +153,34 @@ class ContextManager:
         tools: Optional[list[dict[str, Any]]] = None,
     ) -> int:
         """Use a measured prefix when available and estimate subsequent items."""
-        measured = getattr(self._context_model, "active_context_tokens", None)
+        model = self._context_model or getattr(self._compressor, "_llm", None)
+        if self.budget.context_limit_source != "config" and getattr(model, "provider", None) == "openai_chatgpt":
+            # The router caches successful and failed metadata lookups separately.
+            window = getattr(model, "context_window", None)
+            if isinstance(window, ContextWindow) and (
+                window.tokens != self.budget.model_context_limit or window.source != self.budget.context_limit_source
+            ):
+                self.budget = ContextBudget.from_llm(model)
+                self._failed_compaction = None
+                self._warned = False
+        measured = getattr(model, "active_context_tokens", None)
         if callable(measured):
             total = measured(messages, system=system, tools=tools)
-            if total is not None:
+            if isinstance(total, int):
                 return total
-        fixed = self._fixed_request_tokens(system, tools)
-        raw = fixed + estimate_messages_tokens(messages)
-        if (getattr(self._context_model, "provider", None) == "openai_chatgpt"
-                and raw <= self.budget.safe_input_limit):
+        if getattr(model, "provider", None) == "openai_chatgpt":
+            from app.models.append_prefix import INSTRUCTION, prepare_history
+
+            # Managed histories already carry instructions and tool schemas.
+            # Project pending updates on a copy so each definition counts once.
+            if any(item.get(INSTRUCTION) for item in messages):
+                messages = list(messages)
+                prepare_history(messages, tools, system)
+                fixed = 0
+            else:
+                fixed = self._fixed_request_tokens(system, tools)
             return fixed + estimate_active_messages_tokens(messages)
-        return raw
+        return self._fixed_request_tokens(system, tools) + estimate_messages_tokens(messages)
 
     @staticmethod
     def _fixed_request_tokens(system, tools):
@@ -159,7 +198,10 @@ class ContextManager:
         """给 /context 看的预算 + recent window + summary 状态快照。"""
         from app.agent.context_budget import estimate_tokens
         import json
-        message_tokens = estimate_messages_tokens(messages)
+        model = self._context_model or getattr(self._compressor, "_llm", None)
+        message_tokens = (estimate_active_messages_tokens(messages)
+                          if getattr(model, "provider", None) == "openai_chatgpt"
+                          else estimate_messages_tokens(messages))
         system_tokens = estimate_tokens(system)
         tool_tokens = estimate_tokens(json.dumps(tools, ensure_ascii=False)) if tools else 0
         est = self.estimate(messages, system=system, tools=tools)
@@ -285,7 +327,7 @@ class ContextManager:
         model = self._context_model or getattr(self._compressor, "_llm", None)
         if getattr(model, "provider", None) == "openai_chatgpt":
             return self._compact_oauth(model, messages, system=system, tools=tools, cancel=cancel,
-                                       estimated=est)
+                                       estimated=est, force=force)
 
         compaction_started = time.monotonic()
         self._emit(RunEvent(kind=events.CONTEXT_COMPACTION_STARTED, payload={"token_before": est}))
@@ -353,7 +395,7 @@ class ContextManager:
             self._remember_failure(est, result.reason or "压缩未发生")
             self._emit(RunEvent(
                 kind=events.CONTEXT_COMPACTION_FAILED,
-                text=(result.reason or "压缩未发生") + "；自动重试至少间隔5分钟且输入需有明显变化，/context compact 可手动重试",
+                text=(result.reason or "压缩未发生") + "；超出安全预算时冷却5分钟后可自动重试，/context compact 可手动重试",
             ))
             return False
 

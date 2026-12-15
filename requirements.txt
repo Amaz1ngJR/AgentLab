@@ -13,8 +13,9 @@ jsonschema>=4.18.0
 # 1.27.2 includes Windows executable resolution and process-tree cleanup.
 mcp>=1.27.2
 
-# Code syntax highlighting
+# Terminal code highlighting and Mermaid diagrams
 pygments>=2.17.0
+termaid>=0.16.0,<0.17
 
 # Web search (optional, for web_search tool)
 ddgs>=9.0.0

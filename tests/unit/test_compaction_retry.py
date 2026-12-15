@@ -67,6 +67,25 @@ def test_small_schema_fluctuation_does_not_reset_failure(monkeypatch):
     assert len(calls) == 1
 
 
+def test_hard_limit_can_retry_unchanged_history_after_cooldown(monkeypatch):
+    manager, clock, estimate, calls, _ = setup(monkeypatch)
+    estimate[0] = manager.budget.safe_input_limit + 1
+    for elapsed, attempts in [(0, 1), (299, 1), (1, 2)]:
+        clock[0] += elapsed
+        with pytest.raises(ContextBudgetExceeded):
+            manager.compact_before_model_call([])
+        assert len(calls) == attempts
+
+
+def test_native_compaction_can_retry_same_input_after_cooldown(monkeypatch):
+    manager, clock, estimate, _, _ = setup(monkeypatch)
+    manager.bind_context_model(SimpleNamespace(provider="openai_chatgpt"))
+    manager._remember_failure(estimate[0], "server_error")
+    assert manager.retry_status(estimate[0])["blocked"]
+    clock[0] += 300
+    assert not manager.retry_status(estimate[0])["blocked"]
+
+
 def test_window_pressure_retries_after_early_compaction_failure(monkeypatch):
     manager, _, estimate, calls, _ = setup(monkeypatch)
     budget = ContextBudget.from_context_size(100_000, auto_compact_token_limit=20_000)

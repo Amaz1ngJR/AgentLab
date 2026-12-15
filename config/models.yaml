@@ -9,7 +9,7 @@
 models:
   codex:
     provider: openai_chatgpt
-    model: gpt-6.2-sol
+    model: gpt-6.3-astra
     capabilities: [chat, tools, vision]
     params:
       reasoning_effort: medium

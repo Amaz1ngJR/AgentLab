@@ -143,6 +143,7 @@ class ResponsesWebSocket:
                 full_context_reason = "input_not_appended"
             elif (isinstance(tool_choice := params.get("tool_choice"), dict)
                   and tool_choice.get("type") == "allowed_tools"
+                  and not params.get("tools")
                   and any(item.get("type") == "compaction" for item in previous)):
                 # A continuation can lose the additional_tools declarations
                 # from compacted history while still validating tool_choice.

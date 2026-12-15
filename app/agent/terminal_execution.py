@@ -84,6 +84,8 @@ class TerminalExecution:
     # A guess from the user's wording (see runtime.TurnExpectation), not evidence.
     # It buys one reminder and a factual note; it never decides the run status.
     expected: bool = False
+    remote_required: bool = False
+    session_executed: bool = False
     last_error: str | None = None
     errors: list[str] = field(default_factory=list)
     # Sessions an earlier turn left running. They do not block unrelated turns
@@ -137,6 +139,7 @@ class TerminalExecution:
                        wait_for_exit: bool = False, executed: bool = True) -> None:
         if executed:
             self.attempted = True
+            self.session_executed = True
             self.last_error = None
         if alive:
             if wait_for_exit:
@@ -187,6 +190,9 @@ class TerminalExecution:
         if self.running:
             return "进程尚未退出，" + _poll_guidance(self.running)
         if self.missing_expected_run:
+            if self.remote_required:
+                return ("本轮还没有终端执行记录。请核对当前可用工具，通过 terminal_open 打开终端，"
+                        "或用 terminal_send 继续已有会话。若缺少必要信息或权限，请说明阻塞原因。")
             # The wording may have been misread, so leave the model a way out.
             return ("尚无命令退出记录。若用户要求实际执行，请通过 exec_command 或 shell 执行；"
                     "若无需执行，请直接回答并如实说明本轮未执行命令。")
@@ -197,12 +203,15 @@ class TerminalExecution:
     def completion_error(self) -> str | None:
         """The turn must not report completion while this is set.
 
-        Only observed process state blocks. What the user's wording seemed to
-        ask for is never a reason to fail a turn.
+        Explicit remote actions need terminal evidence before completion.
         """
         if self.running:
             return ("进程尚未退出：" + ", ".join(sorted(self.running))
                     + "。" + _poll_guidance(self.running) + "。")
+        if self.remote_required and not (self.session_executed or (self.attempted and self.exit_code == 0)):
+            if self.denied:
+                return "远程终端工具审批未通过：" + "、".join(sorted(self.denied))
+            return "本轮未取得终端执行记录，无法确认远程操作已执行。"
         return None
 
     def completion_notice(self) -> str | None:

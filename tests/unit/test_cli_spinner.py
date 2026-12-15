@@ -267,6 +267,15 @@ def test_streamed_text_preserves_exact_content(monkeypatch):
     assert screen.rstrip("\n") == "Hello, 本地模型!"
 
 
+def test_streamed_mermaid_draws_once_and_resumes_text(monkeypatch):
+    monkeypatch.setattr("app.cli._supports_color", lambda stream=None: True)
+    source = "前文\n```mermaid\nflowchart TB\nA[输入] --> B[输出]\n```\n后文\n"
+    screen = _drive_spinner_text(list(source), monkeypatch)
+    assert "flowchart" not in screen and "▼" in screen
+    for label in ("前文", "输入", "输出", "后文"):
+        assert screen.count(label) == 1
+
+
 def test_thinking_renderer_preserves_legitimate_repeated_lines(monkeypatch):
     """终端层不做语义去重；合法重复由 Provider 增量规范化保证不被误删。"""
     import app.cli as cli

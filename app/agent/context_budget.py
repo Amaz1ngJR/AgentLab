@@ -117,11 +117,22 @@ def estimate_messages_tokens(messages: list[dict[str, Any]]) -> int:
 
 
 def estimate_active_messages_tokens(messages: list[dict[str, Any]]) -> int:
-    """Estimate rendered items without treating opaque transport bytes as text."""
-    return sum(estimate_message_tokens(
-        {key: value for key, value in item.items() if key != "encrypted_content"}
-        if item.get("type") in {"reasoning", "compaction"} else item
-    ) for item in messages)
+    """Estimate replay cost when no matching provider usage is available."""
+    total = 0
+    for item in messages:
+        encrypted = item.get("encrypted_content")
+        if item.get("type") in {"reasoning", "compaction"} and isinstance(encrypted, str):
+            if item["type"] == "compaction":
+                # Cold replay of native summaries costs roughly one input token
+                # per four encoded characters in observed OAuth requests.
+                total += (len(encrypted) + 3) // 4
+            else:
+                # Codex estimates decoded reasoning bytes minus envelope overhead.
+                decoded = max(0, len(encrypted) * 3 // 4 - 650)
+                total += (decoded + 3) // 4
+            item = {key: value for key, value in item.items() if key != "encrypted_content"}
+        total += estimate_message_tokens(item)
+    return total
 
 
 @dataclass

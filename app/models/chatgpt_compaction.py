@@ -3,11 +3,12 @@ from __future__ import annotations
 
 import re
 
-from openai import APIStatusError
+from openai import APIError
 
 from app.agent.cancel import Cancelled, close_on_cancel
 from app.models.append_prefix import INSTRUCTION
 from app.models.openai_adapter import _repair_responses_tool_pairs
+from app.models.provider_retry import call_with_retry, classify_provider_error
 from app.models.request_audit import emit_request_event, request_usage_fields, start_request
 from app.util.redact import redact
 
@@ -15,16 +16,44 @@ from app.util.redact import redact
 class NativeCompactionError(RuntimeError):
     """A native compaction request did not produce usable replacement history."""
 
+    def __init__(self, message, *, code="invalid_compaction_output", retryable=False, retry_after=None):
+        super().__init__(message)
+        self.code = code
+        self.retryable = retryable
+        self.retry_after = retry_after
+
+
+def _safe_code(value, fallback):
+    if isinstance(value, str) and re.fullmatch(r"[a-zA-Z0-9_-]{1,80}", value) and redact(value) == value:
+        return value
+    return fallback
+
+
+def _stream_failure(event):
+    response = getattr(event, "response", None)
+    error = getattr(response, "error", None) or getattr(event, "error", None) or event
+    if hasattr(error, "model_dump"):
+        error = error.model_dump()
+    fields = error if isinstance(error, dict) else getattr(error, "__dict__", {})
+    reason = getattr(getattr(response, "incomplete_details", None), "reason", None)
+    code = _safe_code(fields.get("code") or reason, event.type)
+    delay = fields.get("retry_after_seconds", fields.get("retry_after"))
+    if not isinstance(delay, (float, int)):
+        match = re.search(r"try again in ([0-9]+(?:\.[0-9]+)?)s", str(fields.get("message", "")), re.I)
+        delay = float(match[1]) if match else None
+    transient = code in {"server_error", "server_is_overloaded", "service_unavailable",
+                         "overloaded", "rate_limit_exceeded", "temporarily_unavailable"}
+    return NativeCompactionError(f"原生压缩流失败 ({code})", code=code,
+                                 retryable=transient, retry_after=delay)
+
 
 def compact_responses(adapter, messages, *, system, cancel=None, timeout=None):
-    # Retry once when the provider explicitly rejects replayed reasoning.
-    output = _compact_once(adapter, messages, system=system, cancel=cancel, timeout=timeout, recover=True)
-    if output is None:
-        output = _compact_once(adapter, messages, system=system, cancel=cancel, timeout=timeout, recover=False)
-    return output
+    def attempt():
+        return _compact_once(adapter, messages, system=system, cancel=cancel, timeout=timeout)
+    return call_with_retry(attempt, max_retries=1, cancel=cancel)
 
 
-def _compact_once(adapter, messages, *, system, cancel, timeout, recover):
+def _compact_once(adapter, messages, *, system, cancel, timeout):
     if cancel is not None:
         cancel.raise_if_cancelled()
     # Tool declarations are local append-only state, restored separately for
@@ -69,8 +98,12 @@ def _compact_once(adapter, messages, *, system, cancel, timeout, recover):
     except Cancelled:
         outcome = "cancelled"
         raise
-    except NativeCompactionError:
-        error_code = "invalid_compaction_output"
+    except NativeCompactionError as exc:
+        error_code = exc.code
+        if audit is not None and exc.retry_after is not None:
+            audit["retry_after_seconds"] = exc.retry_after
+        if adapter._recover_encrypted_history(error_code, None, params, audit):
+            exc.retryable = True
         raise
     except Exception as exc:
         # SDK exception bodies may contain the prompt or opaque state. Never
@@ -83,18 +116,21 @@ def _compact_once(adapter, messages, *, system, cancel, timeout, recover):
         request_id = getattr(exc, "request_id", None) or request_id
         if audit is not None and type(getattr(exc, "status_code", None)) is int:
             audit["request_submitted"] = True
-        if isinstance(exc, APIStatusError) and isinstance(exc.body, dict):
+        decision = classify_provider_error(exc)
+        retryable = decision.retryable
+        if isinstance(exc, APIError) and isinstance(exc.body, dict):
             error = exc.body.get("error", exc.body)
             code = error.get("code") if isinstance(error, dict) else None
-            if isinstance(code, str) and re.fullmatch(r"[a-zA-Z0-9_-]{1,80}", code) and redact(code) == code:
-                error_code = code
-            if recover and adapter._recover_encrypted_history(code, status, params, audit):
-                return None
+            error_code = _safe_code(code, error_code)
+            if adapter._recover_encrypted_history(code, None if status == 200 else status, params, audit):
+                retryable = True
         detail = f"HTTP {status}, {error_code}" if type(status) is int and status >= 400 else error_code
         request_ref = ""
         if isinstance(request_id, str) and re.fullmatch(r"[a-zA-Z0-9_-]{1,128}", request_id) and redact(request_id) == request_id:
             request_ref = f", request_id={request_id}"
-        raise NativeCompactionError(f"Responses 原生压缩请求失败 ({detail}{request_ref})") from None
+        raise NativeCompactionError(f"Responses 原生压缩请求失败 ({detail}{request_ref})",
+                                    code=error_code, retryable=retryable,
+                                    retry_after=decision.retry_after_seconds) from None
     finally:
         if audit is not None:
             emit_request_event("model.request.finished", {
@@ -127,5 +163,5 @@ def _collect_compaction(stream, adapter, audit, cancel):
                     return [item.model_dump(exclude_unset=True, exclude_none=True)]
             break
         elif event.type in {"response.failed", "response.incomplete", "response.error", "error"}:
-            break
+            raise _stream_failure(event)
     raise NativeCompactionError("原生压缩流未完成或未返回有效的加密历史")

@@ -1545,9 +1545,10 @@ def _handle_context_command(session: AgentSession, line: str) -> str:
         ]
         retry = rep.get("compaction_retry")
         if retry and retry["blocked"]:
+            change = (f"，输入需变化至少 {retry['required_change_tokens']} tokens"
+                      if retry.get("needs_change") else "")
             lines.append(f"压缩重试   : 暂缓（{retry['reason']}）；冷却剩余 "
-                         f"{_fmt_duration(retry['remaining_seconds'])}，输入需变化至少 "
-                         f"{retry['required_change_tokens']} tokens；/context compact 可立即手动重试")
+                         f"{_fmt_duration(retry['remaining_seconds'])}{change}；/context compact 可立即手动重试")
         return "\n".join(lines)
 
     if sub == "compact":
@@ -2070,12 +2071,12 @@ def _session_resume_summary(messages: list[dict], limit: int) -> tuple[str, str]
     压缩，在按输入计费的额度上则是实打实的花销。启动时就把这两个数摆出来，
     避免"跑了几小时才发现上下文早就撑到几十万 token"。
     """
-    from app.agent.context_budget import estimate_messages_tokens
+    from app.agent.context_budget import estimate_active_messages_tokens
 
     detail = f"历史消息 {len(messages)} 条"
     if not messages:
         return detail, ""
-    estimated = estimate_messages_tokens(messages)
+    estimated = estimate_active_messages_tokens(messages)
     if limit:
         # 超过窗口时如实显示真实占比，不要夹到 100% —— 否则"已满"和"超出两倍"
         # 看起来一样，而后者根本无法发出请求。
@@ -2305,8 +2306,8 @@ def _build_session(
         # ── 上下文预算 + 压缩(§7.3)──────────────────────────────────────────
         # 按显式配置、提供方元数据、默认值解析模型窗口
         # 预算,在编排稳定点接近 85% 时自动压缩旧历史,避免长 run 撞 token 上限。
-        ctx_budget = ContextBudget.from_llm(llm)
         session_llm = llm.fork()
+        ctx_budget = ContextBudget.from_llm(session_llm)
         # 获取可用的 skills 列表（skill_id）
         available_skills = [s.skill_id for s in skill_catalog.all()]
         ctx_manager = ContextManager(
@@ -3337,6 +3338,10 @@ def _repl(router: RuntimeService) -> int:
                 if queued_input is not None:
                     line, queued_input = queued_input.strip(), None
                 else:
+                    if sys.stdin.isatty():
+                        prewarm = getattr(getattr(router.current, "llm", None), "prewarm", None)
+                        if callable(prewarm):
+                            prewarm()
                     line = pt_session.prompt(
                         composer.message(prompt_fragments) if composer else prompt_fragments,
                         style=_PROMPT_STYLE, default=input_draft,

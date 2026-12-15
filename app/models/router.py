@@ -116,6 +116,11 @@ class ModelRouter:
         child._cache_key_rejected = self._cache_key_rejected
         return child
 
+    def prewarm(self) -> None:
+        warmup = getattr(self._adapter, "prewarm", None)
+        if self.provider == "openai_chatgpt" and callable(warmup):
+            warmup()
+
     def close(self) -> None:
         close = getattr(self._adapter, "close", None)
         if callable(close):
