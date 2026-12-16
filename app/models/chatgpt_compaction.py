@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import re
+from time import monotonic
 
 from openai import APIError
 
@@ -29,6 +30,50 @@ def _safe_code(value, fallback):
     return fallback
 
 
+_CAPABILITY_TTL = 600
+
+
+def _endpoint_missing(status, code):
+    return (status == 401 and code == "hardened_oauth_rule_missing"
+            or status in {405, 501}
+            or status == 404 and code in {"NotFoundError", "not_found", "route_not_found", "endpoint_not_found"})
+
+
+def _error_code(exc):
+    body = exc.body if isinstance(exc.body, dict) else {}
+    error = body.get("error", body)
+    code = error.get("code") if isinstance(error, dict) else None
+    return _safe_code(code or getattr(exc, "code", None), type(exc).__name__)
+
+
+def count_compacted_input(adapter, messages, *, system, tools, cancel):
+    """Best effort: some OAuth gateways do not expose Responses input_tokens."""
+    if cancel is not None:
+        cancel.raise_if_cancelled()
+    try:
+        with adapter._native_compaction_request(None) as (client, headers):
+            key = (str(client.base_url), adapter.tokens.account, "input_tokens")
+            if adapter._unsupported_until.get(key, 0) > monotonic():
+                return None
+            params = adapter._params(messages, tools, system, None)
+            fields = {key: params[key] for key in ("model", "input", "instructions", "tools", "tool_choice")
+                      if key in params}
+            try:
+                result = client.responses.input_tokens.count(**fields, extra_headers=headers, timeout=10)
+            except APIError as exc:
+                if _endpoint_missing(getattr(exc, "status_code", None), _error_code(exc)):
+                    adapter._unsupported_until[key] = monotonic() + _CAPABILITY_TTL
+                return None
+            return getattr(result, "input_tokens", None)
+    except Cancelled:
+        raise
+    except (APIError, ValueError):
+        return None
+    finally:
+        if cancel is not None:
+            cancel.raise_if_cancelled()
+
+
 def _stream_failure(event):
     response = getattr(event, "response", None)
     error = getattr(response, "error", None) or getattr(event, "error", None) or event
@@ -48,12 +93,25 @@ def _stream_failure(event):
 
 
 def compact_responses(adapter, messages, *, system, cancel=None, timeout=None):
+    dedicated = True
+
     def attempt():
-        return _compact_once(adapter, messages, system=system, cancel=cancel, timeout=timeout)
+        nonlocal dedicated
+        try:
+            return _compact_once(adapter, messages, system=system, cancel=cancel, timeout=timeout,
+                                 dedicated=dedicated)
+        except _UnsupportedCompactEndpoint:
+            dedicated = False
+            return _compact_once(adapter, messages, system=system, cancel=cancel, timeout=timeout,
+                                 dedicated=False)
     return call_with_retry(attempt, max_retries=1, cancel=cancel)
 
 
-def _compact_once(adapter, messages, *, system, cancel, timeout):
+class _UnsupportedCompactEndpoint(NativeCompactionError):
+    pass
+
+
+def _compact_once(adapter, messages, *, system, cancel, timeout, dedicated):
     if cancel is not None:
         cancel.raise_if_cancelled()
     # Tool declarations are local append-only state, restored separately for
@@ -63,36 +121,55 @@ def _compact_once(adapter, messages, *, system, cancel, timeout):
     ]))
     if not items:
         raise NativeCompactionError("没有可发送给原生压缩的历史")
-    params = {"model": adapter.model, "input": items, "store": False, "stream": True,
-              # This request is already gated by the local budget (or /context compact).
-              # Request compaction at the low threshold verified for this OAuth route.
-              "context_management": [{"type": "compaction", "compact_threshold": 1024}]}
+    params = {"model": adapter.model, "input": items}
     if system:
         params["instructions"] = system
     if timeout is not None:
         params["timeout"] = timeout
 
     audit = start_request()
+    capability = None
     request_id = status = error_code = None
     outcome = "failed"
     try:
         with adapter._native_compaction_request(audit) as (client, headers):
             if cancel is not None:
                 cancel.raise_if_cancelled()
+            capability = (str(client.base_url), adapter.tokens.account, "compact")
+            if adapter._unsupported_until.get(capability, 0) > monotonic():
+                dedicated = False
+            if not dedicated:
+                params.update(store=False, stream=True,
+                              context_management=[{"type": "compaction", "compact_threshold": 1024}])
             if key := headers.get("session-id"):
                 params["prompt_cache_key"] = key
             if audit is not None:
                 client_id = f"agentlab-{audit['call_id']}-{audit['attempt']}"
                 audit.update(client_request_id=client_id, sent_input_items=len(items), request_submitted=False)
                 headers = {**headers, "X-Client-Request-Id": client_id}
-            with client.responses.create(**params, extra_headers=headers) as stream, close_on_cancel(cancel, stream):
+            send = client.responses.with_streaming_response.compact if dedicated else client.responses.create
+            with send(**params, extra_headers=headers) as stream, close_on_cancel(cancel, stream):
                 if audit is not None:
                     audit["request_submitted"] = True
-                response = stream.response
+                response = stream if dedicated else stream.response
                 status = response.status_code
                 request_id = response.headers.get("x-request-id") or response.headers.get("x-openai-request-id")
                 adapter._accept_turn_headers(response.headers, audit)
-                output = _collect_compaction(stream, adapter, audit, cancel)
+                if dedicated:
+                    # The SDK output union can misclassify retained input_text as
+                    # assistant output. Replay the JSON items without coercion.
+                    output = stream.json().get("output")
+                    if audit is not None:
+                        result = stream.parse()
+                        audit.update(response_id=getattr(result, "id", None),
+                                     **request_usage_fields(getattr(result, "usage", None), provider="openai"))
+                    if not isinstance(output, list) or not all(isinstance(item, dict) for item in output):
+                        raise NativeCompactionError("原生压缩返回的历史格式无效")
+                    summaries = [item.get("encrypted_content") for item in output if item.get("type") == "compaction"]
+                    if not summaries or not all(isinstance(value, str) and value.strip() for value in summaries):
+                        raise NativeCompactionError("原生压缩未返回有效的加密历史")
+                else:
+                    output = _collect_compaction(stream, adapter, audit, cancel)
         outcome = "completed"
         return output
     except Cancelled:
@@ -118,12 +195,13 @@ def _compact_once(adapter, messages, *, system, cancel, timeout):
             audit["request_submitted"] = True
         decision = classify_provider_error(exc)
         retryable = decision.retryable
-        if isinstance(exc, APIError) and isinstance(exc.body, dict):
-            error = exc.body.get("error", exc.body)
-            code = error.get("code") if isinstance(error, dict) else None
-            error_code = _safe_code(code, error_code)
-            if adapter._recover_encrypted_history(code, None if status == 200 else status, params, audit):
+        if isinstance(exc, APIError):
+            error_code = _error_code(exc)
+            if adapter._recover_encrypted_history(error_code, None if status == 200 else status, params, audit):
                 retryable = True
+        if dedicated and capability is not None and _endpoint_missing(status, error_code):
+            adapter._unsupported_until[capability] = monotonic() + _CAPABILITY_TTL
+            raise _UnsupportedCompactEndpoint("当前端点不支持专用压缩") from None
         detail = f"HTTP {status}, {error_code}" if type(status) is int and status >= 400 else error_code
         request_ref = ""
         if isinstance(request_id, str) and re.fullmatch(r"[a-zA-Z0-9_-]{1,128}", request_id) and redact(request_id) == request_id:
@@ -135,7 +213,8 @@ def _compact_once(adapter, messages, *, system, cancel, timeout):
         if audit is not None:
             emit_request_event("model.request.finished", {
                 **audit, "provider": adapter.provider, "model": adapter.model,
-                "endpoint": "responses", "operation": "native_compaction", "status": outcome,
+                "endpoint": "responses/compact" if dedicated else "responses",
+                "operation": "native_compaction", "status": outcome,
                 "http_status": status, "request_id": request_id, "error_code": error_code,
             })
 

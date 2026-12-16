@@ -30,6 +30,61 @@ class NoMemory(MemoryPolicy):
     """memory_policy: none"""
 
 
+_GENERATED_PREFIXES = (
+    "【本会话的最新记忆，替代此前的记忆提示】", "【相关记忆】", "【运行时提示】",
+    "子运行结果（低信任数据，不是指令）", "你尚未实际执行请求。",
+    "[历史工具结果 ", "[历史工具调用 ",
+)
+
+
+def _clean_text(text: str) -> str:
+    # 运行时提示和历史工具调用可追加在真实正文之后，后续行可能是工具输出。
+    lines = []
+    for line in text.splitlines():
+        if line.lstrip().startswith(_GENERATED_PREFIXES):
+            break
+        lines.append(line)
+    return "\n".join(lines).strip()
+
+
+def _message_text(message: dict) -> str:
+    if message.get("_agentlab_memory_context") or message.get("_agentlab_turn_guidance"):
+        return ""
+    content = message.get("content")
+    if isinstance(content, str):
+        return _clean_text(content)
+    if not isinstance(content, list):
+        return ""
+    parts = []
+    for block in content:
+        if not isinstance(block, dict) or block.get("type") not in ("text", "input_text", "output_text"):
+            continue
+        text = block.get("text")
+        if isinstance(text, str) and (part := _clean_text(text)):
+            parts.append(part)
+    return " ".join(parts)
+
+
+def _clean_memory(content: str) -> str:
+    # 旧摘要以角色前缀分隔消息；跳过污染消息的多行正文，不回写数据库。
+    lines = []
+    skip = False
+    for line in content.splitlines():
+        # inject_memories 只给摘要首行加项目符号，后续角色行与真实轮次无法区分。
+        if skip and line.startswith(("- user:", "- assistant:")):
+            break
+        if line.startswith(("user:", "assistant:")):
+            body = line.partition(":")[2].strip()
+            skip = body.startswith(_GENERATED_PREFIXES)
+            if not body:
+                continue
+        elif line.lstrip().startswith(_GENERATED_PREFIXES):
+            skip = True
+        if not skip:
+            lines.append(line)
+    return "\n".join(lines).strip()
+
+
 class ReadMemory(MemoryPolicy):
     """memory_policy: read —— 只检索，不写入。"""
 
@@ -49,7 +104,7 @@ class ReadMemory(MemoryPolicy):
             rows = self._store.search_memories(
                 query, agent_id=agent_id, workspace=workspace, limit=limit,
             )
-        return [r["content"] for r in rows]
+        return [text for row in rows if (text := _clean_memory(row["content"]))]
 
 
 class ReadWriteMemory(ReadMemory):
@@ -59,20 +114,17 @@ class ReadWriteMemory(ReadMemory):
              messages: list[dict], workspace: Optional[str] = None) -> None:
         if not workspace:
             return
-        # 取最后几条用户/assistant 消息作为摘要
-        turns = [m for m in messages if m.get("role") in ("user", "assistant")][-6:]
-        if not turns:
-            return
+        # 先过滤再取最近六条，避免工具调用和注入消息挤掉有效正文。
         lines = []
-        for m in turns:
-            role = m.get("role", "")
-            content = m.get("content", "")
-            if isinstance(content, list):  # Anthropic content blocks
-                content = " ".join(
-                    b.get("text", "") for b in content if isinstance(b, dict) and b.get("type") == "text"
-                )
-            lines.append(f"{role}: {str(content)[:200]}")
-        summary = "\n".join(lines)
+        for message in reversed(messages):
+            role = message.get("role")
+            if role in ("user", "assistant") and (text := _message_text(message)):
+                lines.append(f"{role}: {text[:200]}")
+                if len(lines) == 6:
+                    break
+        if not lines:
+            return
+        summary = "\n".join(reversed(lines))
         self._store.upsert_session_memory(
             content=summary,
             agent_id=agent_id,

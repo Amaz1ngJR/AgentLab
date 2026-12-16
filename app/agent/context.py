@@ -7,6 +7,7 @@
 """
 from __future__ import annotations
 
+import copy
 import time
 
 from typing import Any, Callable, Optional
@@ -50,6 +51,7 @@ class ContextManager:
         self._warned = False  # 避免同一段历史反复发 warning
         self._failed_compaction: dict | None = None
         self._context_model = None
+        self._counted_prefix = None
 
     def bind_context_model(self, llm) -> None:
         self._context_model = llm
@@ -87,6 +89,19 @@ class ContextManager:
                 [*output, *reversed(tail)], messages, system=system, tools=tools,
             )
             after = self.estimate(replacement, system=system, tools=tools)
+            audit.update(token_after_estimated=after, estimation_source="local",
+                         opaque_chars=sum(len(item["encrypted_content"]) for item in output
+                                          if item.get("type") == "compaction"))
+            # Ciphertext length is only a heuristic. Before rejecting a candidate,
+            # count the actual replay payload, including tools and pending input.
+            count = getattr(llm, "count_compacted_input", None)
+            if callable(count) and (after >= estimated or after > self.budget.safe_input_limit):
+                measured = count(replacement, system=system, tools=tools, cancel=cancel)
+                if type(measured) is int and measured > 0:
+                    after = measured
+                    audit["estimation_source"] = "responses/input_tokens"
+                else:
+                    audit["count_unavailable"] = True
             audit["token_after"] = after
             if after > self.budget.safe_input_limit:
                 audit["outcome"] = "budget_exceeded"
@@ -106,6 +121,9 @@ class ContextManager:
             return False
 
         messages[:] = replacement
+        self._counted_prefix = None
+        if audit["estimation_source"] == "responses/input_tokens":
+            self._counted_prefix = (llm, system, copy.deepcopy(tools), copy.deepcopy(messages), after)
         audit.update(applied=True, outcome="completed")
         emit_request_event("context.compaction.finished", audit)
         self._failed_compaction = None
@@ -168,6 +186,11 @@ class ContextManager:
             total = measured(messages, system=system, tools=tools)
             if isinstance(total, int):
                 return total
+        if self._counted_prefix is not None:
+            owner, prompt, definitions, prefix, count = self._counted_prefix
+            if (owner is model and system == prompt and tools == definitions
+                    and messages[:len(prefix)] == prefix):
+                return count + estimate_active_messages_tokens(messages[len(prefix):])
         if getattr(model, "provider", None) == "openai_chatgpt":
             from app.models.append_prefix import INSTRUCTION, prepare_history
 

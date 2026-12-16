@@ -97,6 +97,12 @@ class ModelRouter:
             raise NativeCompactionError("Responses 原生压缩仅支持 ChatGPT OAuth")
         return compact_responses(self._adapter, messages, system=system, cancel=cancel, timeout=timeout)
 
+    def count_compacted_input(self, messages, *, system, tools, cancel=None):
+        from app.models.chatgpt_compaction import count_compacted_input
+
+        ordered = sorted(tools, key=lambda tool: tool["name"]) if tools else None
+        return count_compacted_input(self._adapter, messages, system=system, tools=ordered, cancel=cancel)
+
     def cache_hit_ratio(self, usage: dict) -> float | None:
         cached = usage.get("cache_read_input_tokens")
         total = usage.get("input_tokens")

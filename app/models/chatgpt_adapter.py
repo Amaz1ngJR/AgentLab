@@ -79,6 +79,7 @@ class ChatGPTAdapter:
         self._rejected_reasoning_ids: set[str] = set()
         self._save_rejected_reasoning = None
         self._required_mode_rejected = False
+        self._unsupported_until: dict[tuple[str, str, str], float] = {}
         self._warmup = None
         self._preconnected = False
 
@@ -115,6 +116,8 @@ class ChatGPTAdapter:
         with self._client_lock:
             token = self.tokens.access_token()
             if self._sdk is None or self._sdk.api_key != token:
+                # A new login can reuse the same local account label.
+                self._unsupported_until.clear()
                 if self._sdk is not None:
                     self._websocket.close()
                     self._clear_turn_state()
