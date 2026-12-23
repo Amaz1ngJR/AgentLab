@@ -63,7 +63,7 @@ from app.config.loader import load_config, workspace_root
 from app.mcp.adapter import build_mcp_tools
 from app.mcp.config import enabled_servers
 from app.mcp.manager import MCPManager
-from app.memory import build_memory_policy, inject_memories
+from app.memory import build_memory_policy
 from app.skills import SkillCatalog, make_load_skill_tool
 from app.models.router import build_model_router
 from app.storage import Storage
@@ -1799,9 +1799,6 @@ def _handle_model_command(router: SessionRouter, line: str) -> str:
                     f"  /session new - 新建使用新模型的会话"
                 )
 
-            # 有活跃会话，立即切换
-            from app.agent.context_budget import ContextBudget
-            from app.agent.context import ContextCompressor
             from app.agent.planner import Planner
 
             # 加载目标 profile 的完整配置（包括认证信息）
@@ -1817,27 +1814,6 @@ def _handle_model_command(router: SessionRouter, line: str) -> str:
 
             # 切换模型
             router.current.switch_model(new_llm, new_planner)
-
-            # 更新上下文管理器的预算和压缩器
-            if router.current.context_manager is not None:
-                new_budget = ContextBudget.from_llm(new_llm)
-                # 获取可用的 skills 列表
-                available_skills = []
-                catalog = getattr(router.current, "skill_catalog", None)
-                if catalog is None:
-                    # 如果 session 没有 skill_catalog，尝试重新加载
-                    from app.skills import SkillCatalog
-                    catalog = SkillCatalog.from_dir()
-                if catalog is not None:
-                    available_skills = [s.skill_id for s in catalog.all()]
-                
-                new_compressor = ContextCompressor(
-                    new_llm,
-                    model_profile=target_cfg.profile_name or "",
-                    available_skills=available_skills
-                )
-                router.current.context_manager.budget = new_budget
-                router.current.context_manager._compressor = new_compressor
 
             # 更新环境变量，影响后续新建的会话
             import os
@@ -2297,9 +2273,6 @@ def _build_session(
         # Skill 渐进披露：启动仅注入 L0 目录；规则明确命中的正文由 Runtime
         # 在每轮按 query 激活，不确定时模型可调用 load_skill。
         mem_policy = build_memory_policy(agent_profile.memory_policy, storage)
-        recent = mem_policy.retrieve(
-            "", agent_profile.agent_id, limit=10, workspace=str(ws),
-        )
         base_prompt = agent_profile.system_prompt or build_system_prompt(str(ws))
         # The opening system instructions keep only the stable skill catalog.
         sys_prompt = skill_catalog.inject(base_prompt, agent_profile.skills)
@@ -2363,7 +2336,7 @@ def _build_session(
         # 附加 Skill catalog，Runtime 每轮按 query 激活规则明确命中的 L1 正文。
         sess.skill_catalog = skill_catalog
         sess.profile_skills = list(agent_profile.skills)
-        sess.memory_context = inject_memories("", recent).lstrip()
+        sess.process_lookup = pty_manager.get
         # 附加 agent_profile 供 CLI prompt 显示用(非 AgentSession 核心属性)
         sess.agent_profile = agent_profile
         sess.session_id = session_id

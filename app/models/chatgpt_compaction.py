@@ -8,6 +8,7 @@ from openai import APIError
 
 from app.agent.cancel import Cancelled, close_on_cancel
 from app.models.append_prefix import INSTRUCTION
+from app.models.capabilities import CapabilityCache
 from app.models.openai_adapter import _repair_responses_tool_pairs
 from app.models.provider_retry import call_with_retry, classify_provider_error
 from app.models.request_audit import emit_request_event, request_usage_fields, start_request
@@ -33,6 +34,10 @@ def _safe_code(value, fallback):
 _CAPABILITY_TTL = 600
 
 
+def new_capability_cache():
+    return CapabilityCache(lambda: monotonic(), _CAPABILITY_TTL)
+
+
 def _endpoint_missing(status, code):
     return (status == 401 and code == "hardened_oauth_rule_missing"
             or status in {405, 501}
@@ -52,8 +57,9 @@ def count_compacted_input(adapter, messages, *, system, tools, cancel):
         cancel.raise_if_cancelled()
     try:
         with adapter._native_compaction_request(None) as (client, headers):
-            key = (str(client.base_url), adapter.tokens.account, "input_tokens")
-            if adapter._unsupported_until.get(key, 0) > monotonic():
+            cache = adapter._capability_cache
+            scope = adapter.capability_scope()
+            if cache.get(scope, "input_tokens").supported is False:
                 return None
             params = adapter._params(messages, tools, system, None)
             fields = {key: params[key] for key in ("model", "input", "instructions", "tools", "tool_choice")
@@ -62,9 +68,13 @@ def count_compacted_input(adapter, messages, *, system, tools, cancel):
                 result = client.responses.input_tokens.count(**fields, extra_headers=headers, timeout=10)
             except APIError as exc:
                 if _endpoint_missing(getattr(exc, "status_code", None), _error_code(exc)):
-                    adapter._unsupported_until[key] = monotonic() + _CAPABILITY_TTL
+                    cache.record(scope, "input_tokens", False)
                 return None
-            return getattr(result, "input_tokens", None)
+            count = getattr(result, "input_tokens", None)
+            if type(count) is int and count >= 0:
+                cache.record(scope, "input_tokens", True)
+                return count
+            return None
     except Cancelled:
         raise
     except (APIError, ValueError):
@@ -128,17 +138,20 @@ def _compact_once(adapter, messages, *, system, cancel, timeout, dedicated):
         params["timeout"] = timeout
 
     audit = start_request()
-    capability = None
+    scope = None
     request_id = status = error_code = None
     outcome = "failed"
     try:
         with adapter._native_compaction_request(audit) as (client, headers):
             if cancel is not None:
                 cancel.raise_if_cancelled()
-            capability = (str(client.base_url), adapter.tokens.account, "compact")
-            if adapter._unsupported_until.get(capability, 0) > monotonic():
+            cache = adapter._capability_cache
+            scope = adapter.capability_scope()
+            if cache.get(scope, "compact").supported is False:
                 dedicated = False
             if not dedicated:
+                if cache.get(scope, "stream_compaction").supported is False:
+                    raise NativeCompactionError("当前端点不支持流式压缩")
                 params.update(store=False, stream=True,
                               context_management=[{"type": "compaction", "compact_threshold": 1024}])
             if key := headers.get("session-id"):
@@ -170,6 +183,7 @@ def _compact_once(adapter, messages, *, system, cancel, timeout, dedicated):
                         raise NativeCompactionError("原生压缩未返回有效的加密历史")
                 else:
                     output = _collect_compaction(stream, adapter, audit, cancel)
+            cache.record(scope, "compact" if dedicated else "stream_compaction", True)
         outcome = "completed"
         return output
     except Cancelled:
@@ -199,9 +213,12 @@ def _compact_once(adapter, messages, *, system, cancel, timeout, dedicated):
             error_code = _error_code(exc)
             if adapter._recover_encrypted_history(error_code, None if status == 200 else status, params, audit):
                 retryable = True
-        if dedicated and capability is not None and _endpoint_missing(status, error_code):
-            adapter._unsupported_until[capability] = monotonic() + _CAPABILITY_TTL
-            raise _UnsupportedCompactEndpoint("当前端点不支持专用压缩") from None
+        unsupported_inline = (not dedicated and status == 400 and error_code == "unsupported_parameter"
+                              and getattr(exc, "param", None) == "context_management")
+        if scope is not None and (_endpoint_missing(status, error_code) or unsupported_inline):
+            cache.record(scope, "compact" if dedicated else "stream_compaction", False)
+            if dedicated:
+                raise _UnsupportedCompactEndpoint("当前端点不支持专用压缩") from None
         detail = f"HTTP {status}, {error_code}" if type(status) is int and status >= 400 else error_code
         request_ref = ""
         if isinstance(request_id, str) and re.fullmatch(r"[a-zA-Z0-9_-]{1,128}", request_id) and redact(request_id) == request_id:

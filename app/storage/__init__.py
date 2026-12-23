@@ -123,6 +123,11 @@ CREATE TABLE IF NOT EXISTS context_summaries (
     created_at    TEXT NOT NULL
 );
 
+CREATE TABLE IF NOT EXISTS task_snapshots (
+    session_id TEXT PRIMARY KEY,
+    payload TEXT NOT NULL
+);
+
 CREATE TABLE IF NOT EXISTS turn_recoveries (
     id            INTEGER PRIMARY KEY AUTOINCREMENT,
     session_id    TEXT NOT NULL,
@@ -411,7 +416,21 @@ class Storage:
                         "(SELECT id FROM context_summaries WHERE session_id=?)", (session_id,))
             con.execute("DELETE FROM context_summaries WHERE session_id=?", (session_id,))
             con.execute("DELETE FROM rejected_reasoning WHERE session_id=?", (session_id,))
+            con.execute("DELETE FROM task_snapshots WHERE session_id=?", (session_id,))
             con.execute("DELETE FROM sessions WHERE id=?", (session_id,))
+
+    def save_task_snapshot(self, session_id: str, snapshot: dict) -> None:
+        with self._tx() as con:
+            if not snapshot:
+                con.execute("DELETE FROM task_snapshots WHERE session_id=?", (session_id,))
+                return
+            con.execute("INSERT OR REPLACE INTO task_snapshots(session_id,payload) VALUES (?,?)",
+                        (session_id, json.dumps(redact_value(snapshot), ensure_ascii=False)))
+
+    def load_task_snapshot(self, session_id: str) -> dict:
+        with self._runtime_lock:
+            row = self._con.execute("SELECT payload FROM task_snapshots WHERE session_id=?", (session_id,)).fetchone()
+        return json.loads(row[0]) if row else {}
 
     def load_rejected_reasoning(self, session_id: str, route: str) -> set[str]:
         with self._runtime_lock:

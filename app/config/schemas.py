@@ -54,3 +54,4 @@ class LLMConfig:
     chatgpt_account: str = "default"  # Credential reference only, never OAuth tokens.
     chatgpt_websocket: bool = True
     auto_compact_token_limit: int | None = None
+    disabled_capabilities: list[str] = field(default_factory=list)

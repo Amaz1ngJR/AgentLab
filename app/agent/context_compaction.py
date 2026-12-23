@@ -454,7 +454,7 @@ class ContextCompressor:
         last_user = next((i for i in range(len(messages) - 1, -1, -1)
                           if _is_real_user(messages[i])), None)
         pinned = [m for i, m in enumerate(old)
-                  if m.get("role") in {"system", "developer"} or i == last_user]
+                  if m.get("role") in {"system", "developer"} or m.get("type") == "compaction" or i == last_user]
         protected = rebuild_history([*pinned, *messages[split:]])
         if (target_message_tokens is not None
                 and estimate_messages_tokens(protected) > target_message_tokens):
@@ -560,7 +560,7 @@ class ContextCompressor:
         """把一段历史消息渲染成给压缩模型看的纯文本(脱敏,紧凑)。"""
         return redact("\n".join(
             json.dumps(m, ensure_ascii=False, default=str, separators=(",", ":"))
-            for m in messages if m.get("type") != "reasoning"
+            for m in messages if m.get("type") not in {"reasoning", "compaction"}
         ))
 
     # 单次摘要请求的输出上限。历史越长，结构化摘要越长；4k 会在长历史上被

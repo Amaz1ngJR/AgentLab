@@ -13,6 +13,7 @@ from typing import Any, Callable, Optional
 from app.agent.cancel import CancelToken
 from app.models.context_window import ContextWindow, ContextWindowResolver
 from app.config.schemas import LLMConfig
+from app.models.capabilities import Capability, CapabilityCache
 from app.models.provider_retry import ProviderCircuitBreaker, call_with_retry
 from app.models.request_audit import request_group
 from app.models.protocol import (
@@ -38,7 +39,9 @@ class ModelRouter:
         retry_sleep: Callable[[float], None] = time.sleep,
     ):
         self._adapter = adapter
+        self.check_egress()
         self._context_window = ContextWindowResolver(adapter)
+        self._observed = CapabilityCache()
         self._stream_max_retries = getattr(type(adapter), "stream_max_retries", 2)
         self._switch_transport = (adapter.fallback_after_stream_retries
                                   if hasattr(type(adapter), "fallback_after_stream_retries") else None)
@@ -48,6 +51,12 @@ class ModelRouter:
         self._last_cache_hit_ratio: float | None = None
         self._cache_group = uuid.uuid4().hex
         self._cache_key_rejected = False
+
+    def check_egress(self):
+        from app.config.loader import check_model_egress
+        cfg = getattr(self._adapter, "_cfg", None)
+        if cfg is not None:
+            check_model_egress(cfg)
 
     def bind_cache_scope(self, scope: str) -> None:
         """Bind opt-in routing to a stable, opaque conversation key."""
@@ -77,6 +86,9 @@ class ModelRouter:
         return bool(getattr(self._adapter, "replays_encrypted_reasoning", False))
 
     def prepare_request_history(self, messages, tools, system) -> bool:
+        if self.capability("tools").supported is False:
+            tools = None
+            messages[:] = [m for m in messages if m.get("type") != "additional_tools"]
         prepare = getattr(self._adapter, "prepare_request_history", None)
         if prepare is None:
             return False
@@ -95,11 +107,17 @@ class ModelRouter:
 
         if self.provider != "openai_chatgpt":
             raise NativeCompactionError("Responses 原生压缩仅支持 ChatGPT OAuth")
+        self.check_egress()
+        if self.capability("native_compaction").supported is False:
+            raise NativeCompactionError("当前路由未启用原生压缩")
         return compact_responses(self._adapter, messages, system=system, cancel=cancel, timeout=timeout)
 
     def count_compacted_input(self, messages, *, system, tools, cancel=None):
         from app.models.chatgpt_compaction import count_compacted_input
 
+        self.check_egress()
+        if self.capability("input_tokens").source == "disabled":
+            return None
         ordered = sorted(tools, key=lambda tool: tool["name"]) if tools else None
         return count_compacted_input(self._adapter, messages, system=system, tools=ordered, cancel=cancel)
 
@@ -209,17 +227,50 @@ class ModelRouter:
 
     @property
     def context_window(self) -> ContextWindow:
+        self.check_egress()
         return self._context_window.resolve()
 
     @property
     def capabilities(self) -> list[str]:
-        return list(getattr(getattr(self._adapter, "_cfg", None), "capabilities", []) or [])
+        cfg = getattr(self._adapter, "_cfg", None)
+        return [name for name in getattr(cfg, "capabilities", []) or []
+                if name not in getattr(cfg, "disabled_capabilities", ())]
+
+    def _capability_scope(self):
+        cfg = getattr(self._adapter, "_cfg", None)
+        return (self.provider, self.model, self.profile_name, getattr(cfg, "base_url", None),
+                getattr(cfg, "chatgpt_account", None))
+
+    def capability(self, name: str) -> Capability:
+        cfg = getattr(self._adapter, "_cfg", None)
+        disabled = getattr(cfg, "disabled_capabilities", ())
+        if name in disabled or (name == "parallel_tools" and "tools" in disabled):
+            return Capability(False, "disabled")
+        if name == "context_window":
+            window = self.context_window
+            return Capability(None if window.source == "default" else True, window.source,
+                              self._context_window.expires_at if window.source != "config" else None)
+        if name in {"tools", "parallel_tools"}:
+            evidence = self._observed.get(self._capability_scope(), name)
+            if evidence.supported is not None:
+                return evidence
+        if name in {"native_compaction", "input_tokens"}:
+            if self.provider != "openai_chatgpt":
+                return Capability(False, "adapter")
+            cache = getattr(self._adapter, "_capability_cache", None)
+            if cache is not None:
+                scope = self._adapter.capability_scope()
+                observed = cache.native_compaction(scope) if name == "native_compaction" else cache.get(scope, name)
+                if observed.supported is not None:
+                    return observed
+        return Capability(True, "profile") if name in self.capabilities else Capability()
 
     @property
     def supports_vision(self) -> bool:
         return "vision" in self.capabilities
 
     def chat(self, messages: list[dict], temperature: Optional[float] = None) -> str:
+        self.check_egress()
         return self._adapter.chat(messages, temperature=temperature)
 
     def create_message(
@@ -238,6 +289,9 @@ class ModelRouter:
         retry_until_cancelled: bool = False,
         require_tool: bool = False,
     ) -> ModelResponse:
+        self.check_egress()
+        if self.capability("tools").supported is False:
+            tools = None
         if tools:
             tools = sorted(tools, key=lambda tool: tool["name"])
         adapter_kwargs: dict[str, Any] = {
@@ -294,6 +348,11 @@ class ModelRouter:
                              else self._stream_max_retries),
                 switch_transport=self._switch_transport,
             )
+        calls = getattr(response, "tool_calls", None)
+        if tools and isinstance(calls, list) and calls:
+            self._observed.record(self._capability_scope(), "tools", True)
+            if len(calls) > 1:
+                self._observed.record(self._capability_scope(), "parallel_tools", True)
         usage = getattr(response, "usage", None) or {}
         if self.provider == "openai_chatgpt":
             request["input_tokens"] = usage.get("input_tokens")
@@ -470,6 +529,8 @@ def build_model_router(cfg: Optional[LLMConfig] = None) -> ModelRouter:
         from app.config.loader import load_config
         cfg = load_config()
 
+    from app.config.loader import check_model_egress
+    check_model_egress(cfg)
     canonical = _PROVIDERS.get(cfg.provider)
     if canonical is None:
         raise ValueError(f"未知的 provider='{cfg.provider}'，支持: {sorted(_PROVIDERS)}")

@@ -40,15 +40,21 @@ def _content_parts(content: Any) -> list[str]:
                 f"{_json(block.get('input') or {})}"
             )
         elif block_type == "tool_result":
+            result = block.get("content", "")
+            if isinstance(result, list):
+                result = "\n".join(_content_parts(result))
             parts.append(
                 f"[历史工具结果 {block.get('tool_use_id', '')}] "
-                f"{block.get('content', '')}"
+                f"{result}"
             )
     return parts
 
 
 def _message_to_portable(message: dict[str, Any]) -> tuple[str, str] | None:
     item_type = message.get("type")
+    if (message.get("_agentlab_memory_context") or message.get("_agentlab_turn_guidance")
+            or item_type in {"compaction", "reasoning", "thinking", "redacted_thinking", "additional_tools"}):
+        return None
     if item_type == "function_call":
         return (
             "assistant",

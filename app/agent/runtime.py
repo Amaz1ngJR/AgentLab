@@ -12,7 +12,7 @@ from dataclasses import dataclass, field
 from enum import StrEnum
 from typing import Any, Callable, ContextManager, Optional
 
-from app.agent import events
+from app.agent import events, task_snapshot
 from app.agent.context_budget import (
     ContextBudget,
     ensure_request_budget,
@@ -444,6 +444,12 @@ class AgentSession:
         self.max_task_steps = max_task_steps
         self.messages: list[dict[str, Any]] = []
         self._pending_terminal_sessions: dict[str, str] = {}
+        self.task_snapshot = {}
+        self.snapshot_sink = None
+        self.process_lookup = None
+        self.lost_processes = set()
+        self.opaque_history_lost = False
+        self._restore_snapshot = False
         self._turn_expectation = TurnExpectation()
         self._on_event = on_event or (lambda e: None)
         # RuntimeService 可在不替换 CLI 原渲染回调的前提下旁路订阅完整事件流。
@@ -476,6 +482,8 @@ class AgentSession:
         # 上下文预算/压缩协调者(可选,§7.3)。交给 Orchestrator 在稳定点调用。
         # None 时编排路径不做预算检查与压缩(默认,既有测试不受影响)。
         self.context_manager = context_manager
+        if context_manager is not None:
+            context_manager.before_compaction = self._checkpoint_task
         bind_context_model = getattr(context_manager, "bind_context_model", None)
         if callable(bind_context_model):
             bind_context_model(llm)
@@ -603,12 +611,23 @@ class AgentSession:
 
         return unsubscribe
 
+    def _observe_tool(self, event):
+        terminal = getattr(self, "last_turn_execution", None)
+        codes = terminal.exit_codes if terminal else []
+        offset = getattr(self, "_snapshot_exit_offset", 0)
+        self._snapshot_exit_offset = len(codes)
+        task_snapshot.observe(self.task_snapshot, event, codes[-1] if len(codes) == offset + 1 else None)
+
     def _emit_turn_event(self, event: TurnEvent) -> None:
+        if event.kind == "tool_result" and not self._commit_message_only:
+            self._observe_tool(event)
         self._on_event(event)
         for callback in self._turn_subscribers.snapshot():
             callback(event)
 
     def _emit_run_event(self, event: RunEvent) -> None:
+        if event.kind == events.TOOL_COMPLETED:
+            self._observe_tool(event)
         self._on_run_event(event)
         for callback in self._run_subscribers.snapshot():
             callback(event)
@@ -652,6 +671,19 @@ class AgentSession:
                     pass
         self._closeables = []
 
+    def _checkpoint_task(self, messages=None, *, answer=""):
+        if not self.task_snapshot or self._commit_message_only:
+            return
+        processes = self.pending_terminal_sessions
+        terminal = getattr(self, "last_turn_execution", None)
+        if terminal is not None and messages is not None:
+            processes = terminal.untracked | terminal.running
+        for sid in self.lost_processes:
+            processes.setdefault(sid, self.task_snapshot.get("processes", {}).get(sid, "unknown"))
+        task_snapshot.checkpoint(self.task_snapshot, self.task_store.turn_tasks(), processes, answer)
+        if self.snapshot_sink:
+            self.snapshot_sink(self.task_snapshot)
+
     def switch_model(self, new_llm: ModelRouter, new_planner: Optional[Any] = None) -> None:
         """在当前会话中切换到新模型，转换历史消息格式以保证兼容性。
 
@@ -660,6 +692,20 @@ class AgentSession:
             new_planner: 新的 Planner 实例（如果启用了编排模式）
         """
         from app.models.history import make_history_portable
+        from app.agent.context_budget import ContextBudget
+        from app.agent.context_compaction import ContextCompressor
+
+        check = getattr(new_llm, "check_egress", None)
+        if callable(check):
+            check()
+        if self.context_manager is not None:
+            budget = ContextBudget.from_llm(new_llm)
+            catalog = getattr(self, "skill_catalog", None)
+            compressor = ContextCompressor(new_llm, model_profile=getattr(new_llm, "profile_name", None) or "",
+                                           available_skills=[s.skill_id for s in catalog.all()] if catalog else [])
+        self._checkpoint_task()
+        self.opaque_history_lost |= any(m.get("type") == "compaction" for m in self.messages)
+        self._restore_snapshot = bool(self.task_snapshot)
 
         # 转换历史消息为跨模型兼容的格式
         if self.messages:
@@ -684,6 +730,9 @@ class AgentSession:
             bind_recovery(new_llm)
         if new_planner is not None:
             self._planner = new_planner
+        elif self._orchestrate:
+            from app.agent.planner import Planner
+            self._planner = Planner(new_llm)
 
         # 如果已有编排器，重建它以使用新的 LLM 和 Planner
         if self._orch is not None:
@@ -691,6 +740,8 @@ class AgentSession:
 
         # 重置上下文管理器（如果有）以避免缓存旧模型的 token 计数
         if self.context_manager is not None:
+            self.context_manager.budget = budget
+            self.context_manager._compressor = compressor
             bind_context_model = getattr(self.context_manager, "bind_context_model", None)
             if callable(bind_context_model):
                 bind_context_model(new_llm)
@@ -706,6 +757,12 @@ class AgentSession:
         # 就地清空 messages(而非重新赋值),保持 Orchestrator 共享的引用有效
         self.messages.clear()
         self._pending_terminal_sessions.clear()
+        self.task_snapshot = {}
+        self.lost_processes.clear()
+        self.opaque_history_lost = False
+        self._restore_snapshot = False
+        if self.snapshot_sink:
+            self.snapshot_sink({})
         self.last_turn_usage = {"input_tokens": 0, "output_tokens": 0}
         self.cumulative_usage = {"input_tokens": 0, "output_tokens": 0}
         self.last_turn_seconds = 0.0
@@ -854,6 +911,7 @@ class AgentSession:
             "created_at": time.time(),
         }
         self._turn_recovery = record
+        self._checkpoint_task(self.messages)
         self.recovery_records.append(record)
         if self.recovery_sink is not None:
             record["recovery_id"] = self.recovery_sink(record)
@@ -1023,6 +1081,12 @@ class AgentSession:
         from app.config.loader import workspace_root
 
         pending = self.pending_terminal_sessions
+        if self.process_lookup:
+            for sid in list(pending):
+                if self.process_lookup(sid) is None:
+                    self.lost_processes.add(sid)
+                    self._pending_terminal_sessions.pop(sid, None)
+                    pending.pop(sid)
         if self.child_records:
             workspace = str(workspace_root().resolve())
             self.task_store.reconcile_verified_deliveries({
@@ -1037,17 +1101,24 @@ class AgentSession:
         explicit_process = resume and target in pending
         unfinished_tasks = self.task_store.has_open() or bool(self.task_store.summary().get("failed"))
         continuation = bool(_CONTINUATION.fullmatch(target))
+        followup = resume or continuation or target.startswith(("继续", "请继续", "接着"))
+        if followup and self.lost_processes and not explicit_process:
+            self.last_run_status = "blocked"
+            self.last_run_error = ("原进程无法重新连接：" + "、".join(sorted(self.lost_processes))
+                                   + "。退出状态未知，未重新执行。请明确下一步操作。")
+            return self.last_run_error
         recovery = self.latest_recovery() if (resume or continuation) and not explicit_process else None
         resume_task = unfinished_tasks and not explicit_process and (resume or continuation)
         resume = resume or resume_task or recovery is not None
         running = {}
         if explicit_process:
             running[target] = pending.pop(target)
-        elif recovery is None and not unfinished_tasks and (resume or continuation):
+        elif recovery is None and not unfinished_tasks and followup:
             running, pending = pending, {}
         continuing_process = bool(running)
         terminal_execution = TerminalExecution(running=running, untracked=pending)
         self.last_turn_execution = terminal_execution
+        self._snapshot_exit_offset = 0
         self.last_actual_model = None
         self.last_turn_usage = {"input_tokens": 0, "output_tokens": 0}
         self.last_turn_seconds = 0.0
@@ -1152,6 +1223,16 @@ class AgentSession:
         self.task_store.begin_turn(show_inherited=(mode is not ExecutionMode.DIRECT or resume_task)
                                    and not explicit_process)
         self._prepare_skill_context(user_input)
+        if not self._commit_message_only:
+            if followup or self.opaque_history_lost or self._restore_snapshot:
+                self._turn_guidance += task_snapshot.recovery_hint(self.task_snapshot)
+                self._restore_snapshot = False
+                if self.opaque_history_lost:
+                    self._turn_guidance += "\n【运行时提示】原模型的加密历史无法迁移，缺失信息请重新核实。"
+                    self.opaque_history_lost = False
+            self.task_snapshot = task_snapshot.begin(self.task_snapshot, target, followup)
+            if not followup:
+                self.lost_processes.clear()
         if resume_task and pending:
             polls = "、".join(f"{sid}（{tool}）" for sid, tool in sorted(pending.items()))
             self._turn_guidance += (
@@ -1249,6 +1330,15 @@ class AgentSession:
                                              reason="resume_budget_expired"))
                 return self.last_run_error
 
+        retrieve = getattr(getattr(self, "mem_policy", None), "retrieve", None)
+        if (not self._commit_message_only and callable(retrieve)
+                and getattr(self, "agent_profile", None) is not None):
+            from app.memory import inject_memories
+            query = self.task_snapshot.get("goal", target) if continuation else target
+            recalled = retrieve(query, self.agent_profile.agent_id, limit=5, workspace=str(workspace_root()))
+            self.memory_context = inject_memories("", recalled).lstrip()
+            if not self.memory_context:
+                self.messages[:] = [m for m in self.messages if not m.get("_agentlab_memory_context")]
         if not self._commit_message_only and hasattr(self, "memory_context"):
             previous_memory = next((item["content"] for item in reversed(self.messages)
                                     if item.get("_agentlab_memory_context")), None)
@@ -1256,6 +1346,7 @@ class AgentSession:
                 memory = ("【本会话的最新记忆，替代此前的记忆提示】\n"
                           + (self.memory_context or "当前无相关记忆。"))
                 if previous_memory != memory:
+                    self.messages[:] = [m for m in self.messages if not m.get("_agentlab_memory_context")]
                     self.messages.append({"role": "user", "content": memory,
                                           "_agentlab_memory_context": True})
         source = self.tools
@@ -1283,11 +1374,14 @@ class AgentSession:
             manager.enable_long_run(self.auto_max_steps, self.auto_max_tool_calls, self.auto_timeout_seconds)
         self.tools = DelegationRegistry(source, manager, continuation_only=not newly_allowed,
                                         terminal_execution=terminal_execution)
+        if isinstance(self.llm, ModelRouter) and self.llm.capability("parallel_tools").supported is False:
+            self.tools.max_parallel_tools = 1
         def report_budget():
             self.last_run_status = "budget_exhausted"
             text = manager.budget_error or "budget_exhausted"
             self._emit_run_event(RunEvent(kind=events.RUN_FAILED, text=text))
             return text
+        answer = ""
         try:
             if recovery is not None:
                 self.task_store.restore(recovery_plan)
@@ -1354,6 +1448,7 @@ class AgentSession:
                 if self._orch is not None:
                     self._orch._tools = source
                     self._orch._executor._tools = source
+                self._checkpoint_task(answer=answer or "")
 
     def _chat_orchestrated(
         self,

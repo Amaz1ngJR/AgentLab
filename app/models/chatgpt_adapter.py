@@ -79,11 +79,17 @@ class ChatGPTAdapter:
         self._rejected_reasoning_ids: set[str] = set()
         self._save_rejected_reasoning = None
         self._required_mode_rejected = False
-        self._unsupported_until: dict[tuple[str, str, str], float] = {}
+        from app.models.chatgpt_compaction import new_capability_cache
+        self._capability_cache = new_capability_cache()
+        self._capability_client = None
         self._warmup = None
         self._preconnected = False
 
     replays_encrypted_reasoning = True
+
+    def capability_scope(self):
+        client = self._sdk or self._capability_client
+        return (str(client.base_url if client else RESOURCE).rstrip("/"), self.tokens.account, self.model)
 
     def bind_conversation(self, *, cache_key=None):
         key = cache_key if self._cfg.profile_name == "codex" else None
@@ -117,7 +123,7 @@ class ChatGPTAdapter:
             token = self.tokens.access_token()
             if self._sdk is None or self._sdk.api_key != token:
                 # A new login can reuse the same local account label.
-                self._unsupported_until.clear()
+                self._capability_cache.clear()
                 if self._sdk is not None:
                     self._websocket.close()
                     self._clear_turn_state()
@@ -166,6 +172,7 @@ class ChatGPTAdapter:
                 if self._sdk is not None:
                     self._sdk.close()
                     self._sdk = None
+                self._capability_client = None
 
     def _clear_turn_state(self):
         turn = current_codex_turn()
@@ -205,6 +212,7 @@ class ChatGPTAdapter:
     def _native_compaction_request(self, audit):
         with self._transport_lock:
             client = self._client()
+            self._capability_client = client
             if audit is not None:
                 audit.update(transport="http", turn_state_sent=bool(self._turn_routing_headers()),
                              turn_state_received=False)

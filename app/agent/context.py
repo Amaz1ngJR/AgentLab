@@ -52,8 +52,13 @@ class ContextManager:
         self._failed_compaction: dict | None = None
         self._context_model = None
         self._counted_prefix = None
+        self.before_compaction = None
 
     def bind_context_model(self, llm) -> None:
+        if llm is not self._context_model:
+            self._failed_compaction = None
+            self._counted_prefix = None
+            self._warned = False
         self._context_model = llm
 
     def _compact_oauth(self, llm, messages, *, system, tools, cancel, estimated, force):
@@ -347,10 +352,18 @@ class ContextManager:
             if status != "compact" or self.retry_status(est).get("blocked"):
                 return False
 
+        if self.before_compaction:
+            self.before_compaction(messages)
         model = self._context_model or getattr(self._compressor, "_llm", None)
-        if getattr(model, "provider", None) == "openai_chatgpt":
-            return self._compact_oauth(model, messages, system=system, tools=tools, cancel=cancel,
-                                       estimated=est, force=force)
+        capability = getattr(model, "capability", None)
+        if (getattr(model, "provider", None) == "openai_chatgpt"
+                and (not callable(capability) or capability("native_compaction").supported is not False)):
+            applied = self._compact_oauth(model, messages, system=system, tools=tools, cancel=cancel,
+                                          estimated=est, force=force)
+            if applied or not callable(capability) or capability("native_compaction").supported is not False:
+                return applied
+            # Both endpoints were explicitly rejected during this attempt.
+            self._failed_compaction = None
 
         compaction_started = time.monotonic()
         self._emit(RunEvent(kind=events.CONTEXT_COMPACTION_STARTED, payload={"token_before": est}))

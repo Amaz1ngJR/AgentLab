@@ -156,6 +156,7 @@ class SessionRouter:
             )
 
         session.child_checkpoint = checkpoint
+        session.snapshot_sink = lambda state: self._storage.save_task_snapshot(session_id, state)
 
     def _persist_compaction_sources(self, session, session_id):
         ctx = getattr(session, "context_manager", None)
@@ -186,6 +187,11 @@ class SessionRouter:
                 route = _model_route(session)
                 stored_route = (row["model_profile"], row.get("model_provider", ""))
                 session.messages = _portable_for(session, messages, stored_route if stored_route[1] else None)
+                session.task_snapshot = self._storage.load_task_snapshot(session_id)
+                session._restore_snapshot = bool(session.task_snapshot and session.messages is not messages)
+                session.lost_processes = set(session.task_snapshot.get("processes", {}))
+                if session.messages is not messages and any(m.get("type") == "compaction" for m in messages):
+                    session.opaque_history_lost = True
                 session.child_records = self._storage.load_child_runs(session_id)
                 tasks_snapshot = self._storage.load_tasks(session_id)
                 if tasks_snapshot and getattr(session, "task_store", None) is not None:
@@ -210,7 +216,8 @@ class SessionRouter:
         """
         rows = self._storage.list_sessions(workspace=str(workspace_root()))
         for row in rows:
-            if self._storage.count_messages(row["id"]) > 0 and self.switch(row["id"]):
+            has_history = self._storage.count_messages(row["id"]) > 0 or self._storage.load_task_snapshot(row["id"])
+            if has_history and self.switch(row["id"]):
                 return row["id"], True
         return self.new(agent_id=agent_id), False
 
@@ -290,6 +297,7 @@ class SessionRouter:
             return
         self._persist_compaction_sources(sess, session_id)
         self._storage.save_messages(session_id, sess.messages, model_route=_model_route(sess))
+        self._storage.save_task_snapshot(session_id, getattr(sess, "task_snapshot", {}))
         # 标记最后活跃时间:让 resume_or_new 的"最近"= 最后对话时间,而非创建/
         # 重命名时间,避免每次启动恢复到从未对话过的空壳 session。只在确有消息时
         # touch,空会话不抢占"最近"位置。

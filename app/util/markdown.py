@@ -182,6 +182,50 @@ def _maybe_block_prefix(pending: str) -> bool:
     return stripped[0] in _BLOCK_LEAD_CHARS
 
 
+def _vertical_flowchart(source: str, width: int, base: str) -> str | None:
+    """按节点列出出边，用稳定编号表示汇合、回环以及同名节点。"""
+    from termaid import parse
+
+    if not re.match(r"^\s*(?:flowchart|graph)\b", source, re.I):
+        return None
+    graph = parse(source)
+    numbers = {key: i for i, key in enumerate(graph.node_order, 1)}
+    outgoing = {key: [] for key in numbers}
+    for edge in graph.edges:
+        if edge.style.name == "INVISIBLE":
+            continue
+        if edge.source not in numbers or edge.target not in numbers:
+            return None
+        outgoing[edge.source].append(edge)
+
+    rows = []
+
+    def add(prefix, label):
+        indent = " " * display_width(prefix)
+        parts = wrap_styled(" ".join(label.split()), width - len(indent))
+        rows.append(prefix + base + parts[0] + RESET)
+        rows.extend(indent + base + part + RESET for part in parts[1:])
+
+    for key, number in numbers.items():
+        add(f"{CYAN}[{number}]{RESET} ", graph.nodes[key].label or key)
+        edges = outgoing[key]
+        for i, edge in enumerate(edges):
+            if (len(edges) == 1 and numbers[edge.target] == number + 1
+                    and edge.style.name == "SOLID" and not edge.has_arrow_start
+                    and edge.has_arrow_end and edge.arrow_type_end.name == "ARROW"):
+                add(f" {BLUE}▼{RESET} ", edge.label)
+                continue
+            branch = "└" if i == len(edges) - 1 else "├"
+            line = {"DOTTED": "┄", "THICK": "━"}.get(edge.style.name, "─")
+            start = {"CIRCLE": "○", "CROSS": "×"}.get(edge.arrow_type_start.name, "◀")
+            end = {"CIRCLE": "○", "CROSS": "×"}.get(edge.arrow_type_end.name, "▶")
+            arrow = (start if edge.has_arrow_start else line) + line
+            arrow += end if edge.has_arrow_end else line
+            target = f"[{numbers[edge.target]}]"
+            add(f"  {BLUE}{branch}{arrow}{RESET} ", f"{edge.label} {target}")
+    return "\n".join(rows) or None
+
+
 def _mermaid_diagram(source: str, width: int, base: str) -> str | None:
     """Fit a complete diagram to the terminal without wrapping its connectors."""
     if not source.strip() or len(source) > 32_768 or source.count("\n") > 300:
@@ -190,17 +234,24 @@ def _mermaid_diagram(source: str, width: int, base: str) -> str | None:
         from termaid import render_styled
 
         colors = {"node": CYAN, "edge": BLUE, "arrow": BOLD + CYAN, "edge_label": CYAN}
-        # Limit layout passes since
-        # the streaming renderer runs while the terminal output lock is held.
-        for padding, gap, label_width in ((2, 2, None), (0, 1, max(6, width // 4))):
+        # 输出锁内最多布局三次，按紧凑布局的实际超宽比例再收窄标签。
+        label_width = None
+        for attempt in range(3):
+            padding, gap = (0, 1) if attempt else (2, 2)
             lines = render_styled(source, padding_x=padding, gap=gap,
                                   max_label_width=label_width)["lines"]
             if not lines:
                 return None
+            required = max(sum(display_width(part["text"]) for part in line) for line in lines)
+            if required > width:
+                narrower = max(6, width // 4 if label_width is None
+                               else label_width * width // required)
+                if narrower == label_width:
+                    break
+                label_width = narrower
+                continue
             rows = []
             for line in lines:
-                if sum(display_width(part["text"]) for part in line) > width:
-                    break
                 chunks = []
                 for part in line:
                     text = part["text"]
@@ -208,8 +259,9 @@ def _mermaid_diagram(source: str, width: int, base: str) -> str | None:
                         text = colors.get(part["style"], base) + text + RESET
                     chunks.append(text)
                 rows.append("".join(chunks))
-            else:
-                return "\n".join(rows)
+            return "\n".join(rows)
+        if width >= 12:
+            return _vertical_flowchart(source, width, base)
     except Exception:
         # A missing dependency or malformed diagram must not interrupt a turn.
         return None

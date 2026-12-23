@@ -125,6 +125,22 @@ def load_profiles() -> dict[str, ModelProfile]:
     return profiles
 
 
+def check_model_egress(cfg: LLMConfig) -> None:
+    """Validate model destinations before client creation and model switching."""
+    from urllib.parse import urlsplit
+
+    allowed = os.getenv("AGENTLAB_ALLOWED_MODEL_PROFILES")
+    if allowed is not None and cfg.profile_name not in {p.strip() for p in allowed.split(",") if p.strip()}:
+        raise PermissionError("当前模型外发策略不允许此 profile，已保留原会话。")
+    local_only = os.getenv("AGENTLAB_LOCAL_ONLY", "").strip().lower()
+    if local_only not in {"", "0", "false", "no", "off"}:
+        target = urlsplit(cfg.base_url or "")
+        if (cfg.provider == "openai_chatgpt" or target.scheme not in {"http", "https"}
+                or target.hostname not in {"localhost", "127.0.0.1", "::1"}
+                or target.username is not None or "\\" in target.netloc):
+            raise PermissionError("当前模型外发策略仅允许本机回环地址，已保留原会话。")
+
+
 def load_config(profile_name: Optional[str] = None) -> LLMConfig:
     """合并 .env + profile，返回 LLMConfig。
 
@@ -208,7 +224,10 @@ def load_config(profile_name: Optional[str] = None) -> LLMConfig:
         if prompt_cache_ttl not in {"5m", "1h"}:
             raise ValueError("LLM_PROMPT_CACHE_TTL 只能是 '5m' 或 '1h'")
 
-    return LLMConfig(
+    disabled = params.get("disabled_capabilities", [])
+    if not isinstance(disabled, list) or not all(isinstance(name, str) for name in disabled):
+        raise ValueError("disabled_capabilities 必须是能力名列表")
+    cfg = LLMConfig(
         provider=profile.provider,
         model=profile.model,
         base_url=base_url,
@@ -230,5 +249,8 @@ def load_config(profile_name: Optional[str] = None) -> LLMConfig:
             "LLM_CHATGPT_WEBSOCKET", default=params.get("chatgpt_websocket", True) is True,
         )),
         capabilities=list(profile.capabilities),
+        disabled_capabilities=disabled,
         auto_compact_token_limit=auto_compact_limit,
     )
+    check_model_egress(cfg)
+    return cfg

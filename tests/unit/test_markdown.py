@@ -124,6 +124,37 @@ def test_mermaid_sequence_and_adjacent_fences():
     assert md.render(source, color=False) == source
 
 
+def test_mermaid_shrinks_labels_again_before_vertical_fallback():
+    branches = "\n".join(f"A --> B{i}[one two three four five six seven eight]" for i in range(4))
+    diagram = plain(f"```mermaid\ngraph TD\n{branches}\n```", width=44)
+    assert "┌" in diagram and diagram.count("eight") == 4
+    assert max(map(display_width, diagram.splitlines())) < 44
+
+
+def test_mermaid_vertical_flow_preserves_branches_merge_cycle_and_wrapping():
+    source = """```mermaid
+flowchart LR
+    A[用户发起 Seek] --> B{选择解码路径}
+    B -->|音频| C[音频并行预解码]
+    B -->|视频| D[视频并行预解码]
+    C --> E[等待音视频全部准备完毕]
+    D --> E
+    E -.->|重试| A
+    style E fill:#bbdefb
+```
+后文"""
+    diagram = plain(source, width=32)
+    assert "[1] 用户发起 Seek" in diagram and "▼" in diagram
+    assert "音频 [3]" in diagram and "视频 [4]" in diagram
+    assert "▶ [5]" in diagram and "┄┄▶ 重试 [1]" in diagram
+    assert "flowchart" not in diagram and diagram.endswith("后文")
+    for width in (16, 32):
+        visible = strip_ansi(stream(source, width=width, chunk=3))
+        assert visible == plain(source, width=width)
+        assert max(map(display_width, visible.splitlines())) < width
+        assert "等待音视频全部准备完毕" in "".join(visible.split())
+
+
 def test_mermaid_falls_back_to_source_when_invalid_incomplete_or_too_wide():
     for body, closing in [("unknownDiagram\n  hello", "```"),
                           ("flowchart TD\n A-->B", ""),

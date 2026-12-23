@@ -29,6 +29,10 @@ class ContextWindowResolver:
         self._cached: ContextWindow | None = None
         self._expires = 0.0
 
+    @property
+    def expires_at(self) -> float | None:
+        return self._expires or None
+
     def resolve(self) -> ContextWindow:
         configured = positive_int(getattr(getattr(self.adapter, "_cfg", None), "context_size", None))
         if configured is not None:
