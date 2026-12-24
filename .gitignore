@@ -45,8 +45,6 @@ skills/*
 #other
 .DS_Store
 
-docs/代码剖析.md
-
 # 虚拟环境 
 agentlab/
 .agentlab/tool-output/

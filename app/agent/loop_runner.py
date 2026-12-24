@@ -26,6 +26,8 @@ from dataclasses import dataclass
 from datetime import datetime
 from typing import Any, Callable
 
+from app.protocol.errors import RuntimeFailure, is_policy_refusal
+from app.agent.acceptance import assess
 from app.agent.approval import ApprovalPolicy
 from app.agent.cancel import CancelToken, Cancelled
 from app.agent.events import (
@@ -304,7 +306,7 @@ class LoopRunner:
                 # 执行任务（委托给 Orchestrator）
                 exec_result = self._execute_iteration(cancel)
                 if exec_result == "blocked":
-                    return self._finish_blocked("审批被拒或权限不足")
+                    return self._finish_blocked(self._last_execution_error or "审批被拒或权限不足")
                 elif exec_result == "cancelled":
                     return self._finish_cancelled()
                 elif exec_result == "failed":
@@ -426,6 +428,9 @@ class LoopRunner:
             self._last_execution_error = f"{type(exc).__name__}: {exc}"
             self.budget_used.tool_calls += getattr(
                 self.orchestrator, "last_run_tool_calls", 0)
+            if is_policy_refusal(exc):
+                self._last_execution_error = RuntimeFailure.from_exception(exc).message
+                return "blocked"
             return "failed"
 
         # 累计真实工具调用数(替掉原来写死的 +5)
@@ -470,6 +475,11 @@ class LoopRunner:
         if cancel is not None:
             cancel.raise_if_cancelled()
 
+        if result.status == "pass":
+            problem = assess(checks=[check.status for check in result.checks], expected=max(1, len(checks)))
+            if problem:
+                result = VerificationResult(status="blocked", checks=result.checks,
+                                            failure_category="missing_evidence", next_hint=problem)
         self.on_event(RunEvent(
             kind=VERIFICATION_COMPLETED,
             text=f"验证{'通过' if result.is_success() else '失败'}",

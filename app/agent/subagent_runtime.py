@@ -10,6 +10,7 @@ from dataclasses import replace
 from pathlib import Path
 from typing import Any, Callable
 
+from app.protocol.errors import is_policy_refusal
 from app.agent.approval import ApprovalPolicy, AutoApprove, DenyAll, InteractivePolicy
 from app.agent.cancel import CancelToken, Cancelled
 from app.agent.events import RunEvent, SUBAGENT_PROGRESS
@@ -414,7 +415,7 @@ class SubagentRuntimeFactory:
             partial = _last_assistant_text(getattr(child, "messages", []))
             output = f"{partial}\n\n{child.last_run_error}" if partial else child.last_run_error
         except Exception as exc:
-            child.last_run_status = "failed"
+            child.last_run_status = "blocked" if is_policy_refusal(exc) else "failed"
             child.last_run_error = f"{type(exc).__name__}: {exc}"
             output = child.last_run_error
         finally:

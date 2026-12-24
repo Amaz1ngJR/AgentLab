@@ -241,10 +241,7 @@ class Orchestrator:
         self.subagent_results = {}
         self.subagent_merge_plan = []
         self._auto_execute_requested = auto_execute
-        if not resume:
-            # 非 resume 模式:清空旧任务,只展示本轮计划
-            self.store.clear()
-        else:
+        if resume:
             # resume 模式:保留已有任务,把中断/失败的任务重置后继续推进
             reset_count = self.store.reset_for_resume()
             if reset_count > 0:
@@ -322,6 +319,9 @@ class Orchestrator:
                                       "policy": asdict(plan.execution_plan.policy)}
             if planned.subagent is not None:
                 planned.task.execution["subagent"] = asdict(planned.subagent)
+        # 新计划生成后再替换旧任务，避免规划请求被拒时丢失已有证据。
+        if not resume:
+            self.store.clear()
         self.store.extend(self._namespace_tasks(plan.tasks))
         planned_tasks = self.store.all()
         def has_parent_consumer(child_id):
@@ -590,6 +590,8 @@ class Orchestrator:
                         on_auto_execute=self._enable_auto_execute,
                         adoption_scope=adoption_scope,
                         delivery_sid=delivery_sid,
+                        final_task=not any(t.id != task.id and t.status in {"pending", "in_progress"}
+                                           for t in self.store.all()),
                     )
                 if self._auto_execute_requested and not auto_execute:
                     auto_execute = True
@@ -633,11 +635,10 @@ class Orchestrator:
         # ── 3. 收尾 ──────────────────────────────────────────────────────────
         snapshot = self.store.snapshot()
         terminal_execution = getattr(self._tools, "terminal_execution", None)
-        if terminal_execution is not None and (problem := terminal_execution.completion_error()):
-            # Keep the model's analysis; the bracket marks what is missing.
+        if terminal_execution is not None and (problem := terminal_execution.acceptance_error(last_text)):
             self.last_run_status = "blocked"
             self.last_run_error = problem
-            text = f"{last_text}\n\n[未完成] {problem}" if last_text else problem
+            text = f"[未完成] {problem}"
             self._emit(RunEvent(kind=events.RUN_FAILED, text=text, payload={"tasks": snapshot}))
             return text
         if self.store.is_stalled():

@@ -97,7 +97,7 @@ def test_invalid_arguments_can_be_corrected_without_approval(mode):
         assert out.status == COMPLETED
     else:
         session = AgentSession(router, reg, Approval(), max_steps=4)
-        assert session.chat("请修改代码") == "done"
+        assert session.chat("请调用 save 保存参数") == "done"
         messages = session.messages
     assert executed == [{"value": "safe"}]
     assert approvals == [("save", {"value": "safe"})]
@@ -226,8 +226,8 @@ def test_failed_shell_cannot_be_used_as_direct_completion_evidence(monkeypatch, 
         _resp_text("测试通过"),
     ]), _registry(shell.SHELL), max_steps=4)
     result = session.chat("运行测试")
-    # The exit code is reported as a fact next to the model's text instead of
-    # replacing it; the model's claim and the failure stay visible together.
-    assert "测试通过" in result
+    # A failed command may be reported honestly, but never as a passing test.
+    assert "测试通过" not in result
+    assert "测试失败" in result
     assert "命令退出码为 1" in result
-    assert session.last_run_status == "completed"
+    assert session.last_run_status == "blocked"

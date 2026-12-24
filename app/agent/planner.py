@@ -14,6 +14,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 
+from app.protocol.errors import is_policy_refusal
 from app.agent.cancel import Cancelled, CancelToken
 from app.agent.tasks import PENDING, Task
 from app.agent.execution_plan import ExecutionPlan, PlannedTask, parse_execution_plan, validate_execution_plan
@@ -124,6 +125,8 @@ class Planner:
         except Cancelled:
             raise
         except Exception as exc:
+            if is_policy_refusal(exc):
+                raise
             self.last_diagnostics = [f"规划失败，已退化为单任务: {type(exc).__name__}: {exc}"]
             tasks = []
         if not tasks:

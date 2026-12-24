@@ -811,15 +811,15 @@ class RuntimeService:
                     pending = token.finish_or_drain_steering()
                     if not pending:
                         break
-                    if token.cancelled:
+                    if token.cancelled or getattr(session, "last_run_failure", None):
                         session.messages.extend({"role": "user", "content": text} for text in pending)
                         break
                     result = execute_chat("\n\n".join(pending), cancel=token)
             session.last_turn_usage = accumulated_usage
             session.last_turn_seconds = accumulated_seconds
-            self.router.persist(target_id)
-            # 正常返回不代表目标完成：Direct 耗尽预算时可恢复，但不是成功。
+            # persist 写入编排审计后会清空 last_run_status。
             run_status = getattr(session, "last_run_status", "")
+            self.router.persist(target_id)
             suspended = run_status == "budget_exhausted"
             cancelled = not suspended and (token.cancelled or run_status == "cancelled")
             status = (
@@ -827,8 +827,12 @@ class RuntimeService:
                 "blocked" if run_status == "blocked" else
                 "failed" if run_status == "failed" else "completed"
             )
-            save_finished_turn(status, "task_failed" if status == "failed" else None)
+            failure = getattr(session, "last_run_failure", None) if status == "blocked" else None
+            failure_code = failure.code if failure else ("task_failed" if status == "failed" else None)
+            save_finished_turn(status, failure_code)
             payload = terminal_payload(result=result)
+            if failure:
+                payload["error"] = failure.to_dict()
             if suspended:
                 payload.update(reason=run_status, resumable=True)
             elif cancelled:

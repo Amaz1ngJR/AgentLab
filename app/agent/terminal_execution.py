@@ -9,6 +9,8 @@ from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, field
 
+from app.agent.acceptance import Acceptance, assess
+
 
 # Tools that run one command and report a process exit status.
 COMMAND_TOOLS = frozenset({"exec_command", "write_stdin", "shell"})
@@ -93,9 +95,17 @@ class TerminalExecution:
     untracked: dict[str, str] = field(default_factory=dict)
     file_write_tools: set[str] = field(default_factory=set)
     integrated_agents: set[str] = field(default_factory=set)
+    acceptance: Acceptance = field(default_factory=Acceptance)
+
+    def acceptance_error(self, answer=""):
+        return assess(blocked=(self.completion_error(), self.acceptance.problem(answer)))
 
     def facts(self) -> dict:
         facts = {}
+        if self.acceptance.test_status:
+            facts["verification"] = {"status": self.acceptance.test_status,
+                                     "revision": self.acceptance.revision,
+                                     "exit_code": self.acceptance.test_exit}
         if self.file_write_tools:
             facts["file_write_tools"] = sorted(self.file_write_tools)
         if self.integrated_agents:

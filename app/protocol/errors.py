@@ -9,6 +9,10 @@ from app.protocol.json_types import JsonValue, to_json_value
 from app.util.redact import redact
 
 
+def is_policy_refusal(exc: BaseException) -> bool:
+    return getattr(exc, "code", None) == "cyber_policy"
+
+
 @dataclass(frozen=True)
 class RuntimeFailure:
     code: str
@@ -33,10 +37,13 @@ class RuntimeFailure:
              "function": frame.f_code.co_name}
             for frame, lineno in traceback.walk_tb(exc.__traceback__)
         ][-24:]
+        policy = is_policy_refusal(exc)
         return cls(
-            code="runtime_error",
-            category="runtime",
-            message=redact(f"{type(exc).__name__}: {exc}"),
+            code="cyber_policy" if policy else "runtime_error",
+            category="policy" if policy else "runtime",
+            user_action_required=policy,
+            message=("模型服务端因网络安全策略拒绝了请求（cyber_policy），已停止自动重试。"
+                     if policy else redact(f"{type(exc).__name__}: {exc}")),
             details={"exception_type": type(exc).__name__, "traceback": frames},
         )
 

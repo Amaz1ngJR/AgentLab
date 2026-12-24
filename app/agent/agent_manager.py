@@ -1183,7 +1183,7 @@ class DelegationRegistry(ToolRegistry):
         return self.max_parallel_tools
 
     def prepare_parallel(self, name, args, *, cancel=None):
-        if name in MANAGEMENT_TOOLS:
+        if name in MANAGEMENT_TOOLS or (self.terminal_execution and self.terminal_execution.acceptance.read_only):
             return None
         runner = self.source.prepare_parallel(name, args, cancel=cancel)
         if runner is None:
@@ -1195,6 +1195,11 @@ class DelegationRegistry(ToolRegistry):
 
     def execute(self, name, args, **kwargs):
         self.manager.pump()
+        evidence = self.terminal_execution
+        if evidence is not None and evidence.acceptance.read_only:
+            from app.agent.recovery_git import recovery_read_only
+            if name not in {"report_progress", "request_user_input", "load_skill"} and not recovery_read_only(name, args):
+                return "本次任务仅允许只读操作", True
         if name in MANAGEMENT_TOOLS:
             if not self.manager.allowed:
                 return "delegation disabled", True
@@ -1206,9 +1211,8 @@ class DelegationRegistry(ToolRegistry):
                 self.delivery_errors[sid] = result
             elif name == "integrate_agent":
                 self.delivery_errors.pop(sid, None)
-                if (self.terminal_execution is not None and sid
-                        and not json.loads(result).get("already_integrated")):
-                    self.terminal_execution.integrated_agents.add(sid)
+                if evidence is not None and sid and evidence.acceptance.delivery(json.loads(result)):
+                    evidence.integrated_agents.add(sid)
             elif name == "close_agent" and not error and args.get("replaced_by"):
                 self.delivery_errors.pop(sid, None)
             return result, error
@@ -1237,21 +1241,26 @@ class DelegationRegistry(ToolRegistry):
                     reserved = (self.manager.workspace / scope).resolve()
                     if target == reserved or target.is_relative_to(reserved) or reserved.is_relative_to(target):
                         return "path reserved by a write subagent", True
-        evidence = self.terminal_execution
         if evidence is None or name not in EXECUTING_TOOLS:
+            before = evidence.acceptance.before_write(name, args) if evidence and name in FILE_WRITE_TOOLS else {}
             outcome = self.source.execute(name, args, **kwargs)
             if evidence is not None and name in FILE_WRITE_TOOLS and not outcome[1]:
                 evidence.file_write_tools.add(name)
+                evidence.acceptance.changed(before)
             return outcome
         evidence.adopt_process(name, args)
         # A poll counts only for a session owned by this conversation.
         if evidence.tracks_poll(args) if name == POLL_TOOL else may_run_command(name, args):
             evidence.attempted = True
+        offset = len(evidence.exit_codes)
+        running = set(evidence.running)
         with evidence.observe():
             outcome = self.source.execute(name, args, **kwargs)
         # Keep the outcome object (it may carry `fatal`); only the text and the
         # error flag are evidence for this turn.
         evidence.record(name, args, outcome[0], outcome[1])
+        code = evidence.exit_code if len(evidence.exit_codes) == offset + 1 else None
+        evidence.acceptance.command(name, args, code, set(evidence.running) - running, outcome[1])
         return outcome
 
     def record_denied(self, name, *args, **kwargs):

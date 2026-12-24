@@ -7,6 +7,7 @@ import time
 from dataclasses import dataclass
 from typing import Any, Callable
 
+from app.protocol.errors import is_policy_refusal
 from app.agent.cancel import CancelToken, Cancelled
 
 
@@ -191,6 +192,8 @@ def classify_provider_error(exc: BaseException) -> RetryDecision:
     """按 HTTP 状态/网络异常给出是否可安全重试的判断。"""
     # 熔断器已经替当前调用做出快速失败决策。调用方不应在这里等待整个恢复窗口，
     # 否则每个请求都会占住执行线程几十秒。
+    if is_policy_refusal(exc):
+        return RetryDecision(False, reason="cyber_policy")
     if isinstance(exc, CircuitOpenError):
         return RetryDecision(False, retry_after_seconds=exc.retry_after,
                              reason="provider_circuit_open")

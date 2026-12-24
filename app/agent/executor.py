@@ -512,6 +512,7 @@ class Executor:
         on_auto_execute: Optional[Callable[[], None]] = None,
         adoption_scope: Callable[[str], bool] | None = None,
         delivery_sid: str | None = None,
+        final_task: bool = False,
     ) -> TaskOutcome:
         """执行一个任务。就地把对话追加进共享 messages,返回 TaskOutcome。
 
@@ -525,6 +526,8 @@ class Executor:
         tool_calls_made = 0
         successful_tool_calls = 0
         corrected_no_tool = False
+        terminal = getattr(self._tools, "terminal_execution", None)
+        criteria = terminal.acceptance if terminal is not None else None
         model_rounds = 0
         no_progress_rounds = 0
         seen_tool_signatures: set[tuple[str, str]] = set()
@@ -553,6 +556,9 @@ class Executor:
                 manager.deliver(messages)
                 manager.charge_parent_round()
             if steering:
+                if criteria:
+                    for instruction in steering:
+                        criteria.update(instruction)
                 seen_tool_signatures.clear()
                 repeated_requests = 0
                 error_rounds = 0
@@ -569,7 +575,7 @@ class Executor:
                 auto_execute=auto_execute,
                 usage_acc=usage_acc,
                 on_actual_model=on_actual_model,
-                defer_text=delivery_pending(),
+                defer_text=delivery_pending() or bool(criteria and (criteria.change or criteria.tests)),
             )
 
             if not resp.tool_calls:
@@ -585,6 +591,16 @@ class Executor:
                     return TaskOutcome(status=BLOCKED, text=reason, error=reason, model_rounds=model_rounds,
                                        tool_calls_made=tool_calls_made)
 
+            if final_task and criteria and not resp.tool_calls and response_text and not (cancel and cancel.has_steering):
+                problem = terminal.acceptance_error(response_text)
+                if problem and not terminal.completion_error():
+                    retry = (auto_execute or model_rounds < max_steps) and not terminal.denied
+                    correction = criteria.correction(problem, retry, tools)
+                    if correction:
+                        messages.append(correction)
+                        continue
+                    return TaskOutcome(status=BLOCKED, error=problem, text=f"[未完成] {problem}",
+                                       model_rounds=model_rounds, tool_calls_made=tool_calls_made)
             messages.extend(resp.provider_payload)
             if response_text:
                 last_text = response_text
@@ -597,6 +613,9 @@ class Executor:
             if not resp.tool_calls:
                 steering = apply_steering(cancel, messages)
                 if steering:
+                    if criteria:
+                        for instruction in steering:
+                            criteria.update(instruction)
                     seen_tool_signatures.clear()
                     task_context += "\n" + "\n".join(steering)
                     continue

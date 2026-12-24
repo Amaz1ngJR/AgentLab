@@ -40,6 +40,7 @@ class ChatGPTError(ProviderStreamError):
         self.code, self.status_code, self.request_id = code, status, request_id
         self.param, self.retry_after = param, retry_after
         hint = {
+            "cyber_policy": "模型服务端因网络安全策略拒绝了请求",
             "subscription_sharing_usage_limit_exceeded": "额度限制，请查看 https://chatgpt.com/settings/usage",
             "subscription_sharing_user_not_eligible": "该账号或工作区暂不支持 ChatGPT 额度授权",
             "subscription_sharing_invalid_user": "登录身份不可用，请检查账号或重新登录",
@@ -56,7 +57,7 @@ class ChatGPTError(ProviderStreamError):
         message = f"ChatGPT 请求失败 ({', '.join(fields)})：{hint}"
         if isinstance(detail, str) and detail.strip():
             message += "。服务端：" + " ".join(redact(detail).split())[:360]
-        super().__init__(message, retryable=retryable or code in TEMPORARY_CODES)
+        super().__init__(message, retryable=code != "cyber_policy" and (retryable or code in TEMPORARY_CODES))
 
 
 class ChatGPTAdapter:

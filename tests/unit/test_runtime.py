@@ -103,7 +103,8 @@ def test_read_only_followup_keeps_wire_history_below_compaction_threshold(provid
         assert "echo" in definitions_in(session.messages)
 
 
-def test_oauth_commit_message_uses_small_context_and_restores_normal_workflow():
+def test_oauth_commit_message_uses_small_context_and_restores_normal_workflow(tmp_path, monkeypatch):
+    monkeypatch.setenv("WORKSPACE_ROOT", str(tmp_path))
     from unittest.mock import Mock
     from app.skills import SkillCatalog
     from app.skills.loader import Skill
@@ -115,7 +116,7 @@ def test_oauth_commit_message_uses_small_context_and_restores_normal_workflow():
         close = Mock()
 
     commit_model = OAuthRouter([
-        ModelResponse("", [ToolCall("git", "shell", {})], {}, []),
+        ModelResponse("", [ToolCall("git", "shell", {"command": "git status --short"})], {}, []),
         response("feat: 改善用量"),
     ])
 
@@ -126,9 +127,9 @@ def test_oauth_commit_message_uses_small_context_and_restores_normal_workflow():
         return "pending changes"
 
     shell = Tool("shell", "read Git state", {}, read_git_state)
-    write_file = Tool("write_file", "write content", {}, lambda _: "written")
+    write_file = Tool("write_file", "write content", {}, lambda _: str((tmp_path / "x").write_text("updated")))
     model = OAuthRouter([
-        ModelResponse("", [ToolCall("write", "write_file", {})], {}, []),
+        ModelResponse("", [ToolCall("write", "write_file", {"path": "x"})], {}, []),
         response("done"),
     ])
     model.fork = Mock(return_value=commit_model)
@@ -537,7 +538,8 @@ def test_direct_action_request_requires_structured_tool_call():
         on_event=seen.append,
     )
 
-    assert session.chat("继续帮我修复代码") == "已完成修复\n\n[本轮没有已确认的文件写入或子任务集成记录]"
+    assert session.chat("继续帮我修复代码") == "[未完成] 没有已确认的文件写入或子任务集成记录"
+    assert session.last_run_status == "blocked"
     assert not session.last_turn_execution.facts()
     assert "结构化工具接口" in router.calls[1][-1]["content"]
     assert any(event.kind == "tool_call" and event.tool_name == "read_file" for event in seen)
@@ -1149,7 +1151,8 @@ def test_auto_mode_uses_planner_for_multi_step_request():
         orchestrate=True,
         mode="auto",
     )
-    assert session.chat("修改多个文件并运行测试") == "任务完成"
+    assert "未完成" in session.chat("修改多个文件并运行测试")
+    assert session.last_run_status == "blocked"
     assert session.execution_mode.value == "task"
     assert len(router.calls) == 2
 
@@ -1175,13 +1178,14 @@ def test_orchestrated_chat_copies_run_stats_to_session():
     assert session.last_goal == "帮我做点事"
 
 
-def test_auto_execute_keeps_single_step_action_in_direct_mode():
+def test_auto_execute_keeps_single_step_action_in_direct_mode(tmp_path, monkeypatch):
     """免审批策略不应增加一次 Planner 调用。"""
+    monkeypatch.setenv("WORKSPACE_ROOT", str(tmp_path))
     router = FakeRouter([
-        _resp_tool("write", "edit_file", {}),
+        _resp_tool("write", "edit_file", {"path": "x"}),
         _resp_text("修复完成"),
     ])
-    edit = Tool("edit_file", "Edit", {}, lambda _: "written")
+    edit = Tool("edit_file", "Edit", {}, lambda _: str((tmp_path / "x").write_text("fixed")))
     session = AgentSession(llm=router, tools=_registry_with(edit),
                            orchestrate=True, mode="auto")
     session.enable_auto_execute()
@@ -1213,7 +1217,7 @@ def test_auto_execute_finishes_all_tasks_beyond_normal_global_budget():
     )
     session.enable_auto_execute()
 
-    assert session.chat("修改多个文件并运行测试") == "验证完成"
+    assert session.chat("分步骤完成第一步并验证第二步") == "验证完成"
     assert session.last_run_status == "completed"
     assert session.task_store.summary()["completed"] == 2
 
@@ -1234,7 +1238,7 @@ def test_auto_execute_bypasses_task_mode_approval():
     )
     session.enable_auto_execute()
 
-    assert session.chat("请修改代码") == "操作完成"
+    assert session.chat("请执行必要操作") == "操作完成"
     assert session.last_run_status == "completed"
 
 

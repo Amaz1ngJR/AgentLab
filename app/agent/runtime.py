@@ -12,7 +12,9 @@ from dataclasses import dataclass, field
 from enum import StrEnum
 from typing import Any, Callable, ContextManager, Optional
 
+from app.protocol.errors import RuntimeFailure, is_policy_refusal
 from app.agent import events, task_snapshot
+from app.agent.acceptance import Acceptance
 from app.agent.context_budget import (
     ContextBudget,
     ensure_request_budget,
@@ -681,6 +683,8 @@ class AgentSession:
         for sid in self.lost_processes:
             processes.setdefault(sid, self.task_snapshot.get("processes", {}).get(sid, "unknown"))
         task_snapshot.checkpoint(self.task_snapshot, self.task_store.turn_tasks(), processes, answer)
+        if terminal is not None:
+            self.task_snapshot["acceptance"] = terminal.acceptance.snapshot()
         if self.snapshot_sink:
             self.snapshot_sink(self.task_snapshot)
 
@@ -1080,6 +1084,7 @@ class AgentSession:
         """
         from app.config.loader import workspace_root
 
+        self.last_run_failure: RuntimeFailure | None = None
         pending = self.pending_terminal_sessions
         if self.process_lookup:
             for sid in list(pending):
@@ -1214,6 +1219,9 @@ class AgentSession:
         # read it from here. Without an execution tool there is nothing to
         # observe, so stay quiet.
         self._turn_expectation = TurnExpectation.from_request(user_input, self.messages)
+        terminal_execution.acceptance = Acceptance.start(
+            target, self.task_snapshot, continuing=followup, commit_only=self._commit_message_only,
+        )
         terminal_execution.remote_required = self._turn_expectation.remote_execution
         terminal_execution.expected = (
             not self._commit_message_only
@@ -1383,6 +1391,12 @@ class AgentSession:
             return text
         answer = ""
         try:
+            if (isinstance(self.llm, ModelRouter) and self.llm.capability("tools").supported is False
+                    and (terminal_execution.acceptance.change or terminal_execution.acceptance.tests)):
+                self.last_run_status = "blocked"
+                self.last_run_error = "目标模型未启用工具，无法取得所需的变更或测试证据。"
+                self._emit_run_event(RunEvent(kind=events.RUN_FAILED, text=self.last_run_error))
+                return "[未完成] " + self.last_run_error
             if recovery is not None:
                 self.task_store.restore(recovery_plan)
                 self.task_store.begin_turn(show_inherited=True)
@@ -1432,6 +1446,21 @@ class AgentSession:
             if manager.budget_error:
                 return report_budget()
             raise
+        except Exception as exc:
+            if not is_policy_refusal(exc) or cancel.cancelled:
+                raise
+            self.last_run_failure = RuntimeFailure.from_exception(exc)
+            self.last_run_status = "blocked"
+            answer = self.last_run_error = self.last_run_failure.message
+            for task in self.task_store.turn_tasks():
+                if task.status != "in_progress":
+                    continue
+                self.task_store.update_status(task.id, "blocked", error=answer, note=answer)
+                self._emit_run_event(RunEvent(
+                    kind=events.TASK_UPDATED, task_id=task.id, task_status="blocked",
+                    text=answer, payload={"tasks": self.task_store.snapshot()},
+                ))
+            return answer
         finally:
             try:
                 manager.finish()
@@ -1579,7 +1608,8 @@ class AgentSession:
                 isolated_llm.bind_cache_scope(uuid4().hex)
             empty_rounds = 0
             action_request = isolated or self._turn_expectation.use_tools
-            inspect_text_before_display = action_request or (
+            criteria = terminal_execution.acceptance
+            inspect_text_before_display = action_request or criteria.tests or criteria.change or (
                 "[pasted text" in user_input.lower() or "历史工具调用" in user_input
             )
             has_tool_call = False
@@ -1606,6 +1636,8 @@ class AgentSession:
                 steering = apply_steering(cancel, messages)
                 if steering:
                     accepted_steering.extend(steering)
+                    for instruction in steering:
+                        criteria.update(instruction)
                     tool_context += "\n" + "\n".join(steering)
                 return steering
 
@@ -1724,6 +1756,7 @@ class AgentSession:
                         on_text_delta=(
                             on_text_delta if not (terminal_execution.expected
                                                   and not terminal_execution.attempted)
+                            and not (criteria.change or criteria.tests or criteria.test_status or terminal_execution.running)
                             and raw_on_text and not (manager and manager.defer_writer_text()) and (
                                 not inspect_text_before_display or has_tool_call
                             )
@@ -1809,11 +1842,20 @@ class AgentSession:
                                                    or terminal_execution.attempted)
                         messages.append({"role": "user", "content": followup, "_agentlab_turn_guidance": True})
                         continue
-                    if problem := terminal_execution.completion_error():
-                        # Keep the model's analysis; the bracket marks what is missing.
+                    problem = terminal_execution.acceptance_error(response_text)
+                    if problem and (criteria.tests or successful_tools or denied_tools or not action_request
+                                    or terminal_execution.completion_error()):
+                        can_correct = not terminal_execution.completion_error() and not denied_tools and can_retry
+                        if resp.provider_payload:
+                            del messages[-len(resp.provider_payload):]
+                        correction = criteria.correction(problem, can_correct and not corrected_no_tool, tools)
+                        if correction:
+                            messages.append(correction)
+                            continue
                         self.last_run_status = "blocked"
                         self.last_run_error = problem
-                        text = f"{response_text}\n\n[未完成] {problem}" if response_text else problem
+                        text = f"[未完成] {problem}"
+                        messages.append({"role": "assistant", "content": text})
                         self._emit_turn_event(TurnEvent(kind="text", text=text))
                         return text
                     if action_request and not successful_tools and not denied_tools:

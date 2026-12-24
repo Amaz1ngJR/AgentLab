@@ -30,6 +30,16 @@ def _goal(session_id="s1"):
     )
 
 
+def test_loop_does_not_accept_empty_pass_report():
+    orchestrator = MagicMock(last_run_status="completed", last_run_tool_calls=0)
+    verifier = MagicMock()
+    verifier.verify.return_value = VerificationResult(status="pass", checks=[])
+    loop = LoopRunner(_goal(), orchestrator, verifier)
+    loop.run()
+    assert loop.status == "blocked"
+    assert loop.verification_results[-1].failure_category == "missing_evidence"
+
+
 def test_loop_runner_persists_run_iteration_and_verification(tmp_path):
     storage = Storage(tmp_path / "db")
     storage.create_session("s1", "default", "fake", "test")
