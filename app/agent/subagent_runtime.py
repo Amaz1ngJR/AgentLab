@@ -62,8 +62,11 @@ class RestrictedToolRegistry(ToolRegistry):
     """执行前再次限制工具、调用次数和写入路径，不依赖模型遵守提示。"""
 
     def __init__(self, source: ToolRegistry, allowed: set[str], *, max_calls: int = 60,
-                 workspace: Path | None = None, file_scope: tuple[str, ...] = ()):
-        super().__init__()
+                 workspace: Path | None = None, file_scope: tuple[str, ...] = (), channel=None):
+        super().__init__(audit_sink=channel.audits.put if channel else None)
+        self.channel = channel
+        if channel:
+            channel.bind(self)
         self._source = source
         self._allowed = frozenset(allowed)
         self.max_calls = max_calls
@@ -73,10 +76,13 @@ class RestrictedToolRegistry(ToolRegistry):
         self.file_scope = file_scope
 
     def get(self, name: str) -> Tool | None:
+        if self.channel and name in {"report_progress", "ask_parent"}:
+            return super().get(name)
         return self._source.get(name) if name in self._allowed else None
 
     def all(self) -> list[Tool]:
-        return [tool for tool in self._source.all() if tool.name in self._allowed]
+        local = super().all() if self.channel else []
+        return local + [tool for tool in self._source.all() if tool.name in self._allowed]
 
     def schemas(self, **kwargs) -> list[dict[str, Any]]:
         return [tool.to_schema() for tool in self.all()]
@@ -141,6 +147,11 @@ class RestrictedToolRegistry(ToolRegistry):
                 cancel: CancelToken | None = None):
         if cancel is not None:
             cancel.raise_if_cancelled()
+        if self.channel and name in {"ask_parent", "report_progress"}:
+            if self.calls >= self.max_calls:
+                raise Cancelled("budget_exhausted: tool call limit")
+            self.calls += 1
+            return super().execute(name, args, cancel=cancel)
         if name not in self._allowed:
             return f"tool not allowed for this subagent: {name}", True
         if self.calls >= self.max_calls:
@@ -282,7 +293,8 @@ class SubagentRuntimeFactory:
                  max_steps: int = 16, max_tool_calls: int = 60, auto_execute: bool = False,
                  parent_context: str = "", child_token: CancelToken | None = None,
                  lightweight: bool = False, retry_until_cancelled: bool = False,
-                 initial_messages: list[dict] | None = None, preserve_system: bool = False):
+                 initial_messages: list[dict] | None = None, preserve_system: bool = False, channel=None):
+        self.channel = channel
         self.llm = llm
         self.tools = tools
         self.approval = approval or AutoApprove()
@@ -322,11 +334,15 @@ class SubagentRuntimeFactory:
             allowed.discard("shell")
         child_tools = RestrictedToolRegistry(
             self.tools, allowed, max_calls=min(spec.max_tool_calls, self.max_tool_calls),
-            workspace=workspace, file_scope=spec.file_scope,
+            workspace=workspace, file_scope=spec.file_scope, channel=self.channel,
         )
+        if self.channel:
+            allowed.update(("report_progress", "ask_parent"))
         started = time.monotonic()
 
         def forward(event):
+            if self.channel and event.tool_name in {"ask_parent", "report_progress"}:
+                return  # 专用事件与脱敏审计由父级统一转发。
             if event.kind == "message_delta" and event.text and self.first_visible_seconds is None:
                 self.first_visible_seconds = time.monotonic() - started
             if self.on_event is not None:
@@ -394,6 +410,9 @@ class SubagentRuntimeFactory:
                         child.last_run_status = outcome.status
                         child.last_run_error = outcome.error
                         output = outcome.text or outcome.evidence
+                        if self.channel and self.channel.blocker:
+                            # Manager records any pending steering together with the blocked result.
+                            break
                         pending = child_cancel.finish_or_drain_steering()
                         if not pending:
                             break
@@ -426,6 +445,8 @@ class SubagentRuntimeFactory:
             status = "budget_exhausted"
         if timed_out.is_set():
             status = "timed_out"
+        elif self.channel and self.channel.blocker:
+            status = "blocked"
         elif "budget_exhausted" in child.last_run_error:
             status = "budget_exhausted"
         if status in {"succeeded", "budget_exhausted"} and spec.read_only:

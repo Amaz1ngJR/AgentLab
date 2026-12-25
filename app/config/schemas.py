@@ -25,6 +25,26 @@ class ModelProfile:
             self.params = {}
 
 
+@dataclass(frozen=True)
+class CollaborationConfig:
+    enabled: bool = False
+    max_questions_per_child: int = 3
+    max_decisions_per_run: int = 8
+    question_timeout_seconds: float = 60
+    progress_interval_seconds: float = 10
+
+    def __post_init__(self):
+        import math
+        if type(self.enabled) is not bool:
+            raise ValueError("collaboration.enabled 必须是布尔值")
+        for name, value in vars(self).items():
+            if name == "enabled":
+                continue
+            types = (int, float) if name.endswith("_seconds") else (int,)
+            if type(value) not in types or not math.isfinite(value) or value <= 0:
+                raise ValueError(f"collaboration.{name} 必须是有效正数")
+
+
 @dataclass
 class LLMConfig:
     """运行时使用的完整配置，由 load_config() 生成。"""
@@ -55,3 +75,4 @@ class LLMConfig:
     chatgpt_websocket: bool = True
     auto_compact_token_limit: int | None = None
     disabled_capabilities: list[str] = field(default_factory=list)
+    collaboration: CollaborationConfig = field(default_factory=CollaborationConfig)

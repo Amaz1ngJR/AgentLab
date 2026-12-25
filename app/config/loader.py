@@ -18,7 +18,7 @@ from typing import Iterator, Optional
 from dotenv import load_dotenv
 
 from app.config.paths import CONFIG_DIR, PROJECT_ROOT, load_yaml
-from app.config.schemas import LLMConfig, ModelProfile
+from app.config.schemas import CollaborationConfig, LLMConfig, ModelProfile
 
 # 临时覆盖 workspace_root() 的根目录(线程/协程局部)。Loop 模式在隔离 worktree 内
 # 执行任务时,用 use_workspace_root() 把文件/shell 工具的根目录临时指向 worktree,
@@ -104,10 +104,10 @@ def _resolve_env_ref(value: str) -> str:
 
 def load_profiles() -> dict[str, ModelProfile]:
     """加载 config/models.yaml 中所有 profile。"""
-    path = CONFIG_DIR / "models.yaml"
-    if not path.exists():
-        return {}
-    raw = load_yaml(path)
+    return _parse_profiles(load_yaml(CONFIG_DIR / "models.yaml"))
+
+
+def _parse_profiles(raw: dict) -> dict[str, ModelProfile]:
     profiles: dict[str, ModelProfile] = {}
     for name, body in (raw.get("models") or {}).items():
         body = body or {}
@@ -156,7 +156,8 @@ def load_config(profile_name: Optional[str] = None) -> LLMConfig:
             "或用 --profile xxx 启动。可选 profile 见 config/models.yaml。"
         )
 
-    profiles = load_profiles()
+    raw = load_yaml(CONFIG_DIR / "models.yaml")
+    profiles = _parse_profiles(raw)
     profile = profiles.get(active_profile)
     if profile is None:
         raise RuntimeError(
@@ -227,7 +228,15 @@ def load_config(profile_name: Optional[str] = None) -> LLMConfig:
     disabled = params.get("disabled_capabilities", [])
     if not isinstance(disabled, list) or not all(isinstance(name, str) for name in disabled):
         raise ValueError("disabled_capabilities 必须是能力名列表")
+    settings = raw.get("collaboration", {})
+    if not isinstance(settings, dict):
+        raise ValueError("collaboration 必须是映射")
+    try:
+        collaboration = CollaborationConfig(**settings)
+    except TypeError as exc:
+        raise ValueError("collaboration 包含未知设置") from exc
     cfg = LLMConfig(
+        collaboration=collaboration,
         provider=profile.provider,
         model=profile.model,
         base_url=base_url,

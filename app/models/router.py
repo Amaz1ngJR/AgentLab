@@ -130,6 +130,18 @@ class ModelRouter:
             total += cached + usage.get("cache_creation_input_tokens", 0)
         return cached / total if total > 0 and 0 <= cached <= total else None
 
+    @property
+    def collaboration_config(self):
+        return getattr(getattr(self._adapter, "_cfg", None), "collaboration", None)
+
+    def fork_decision(self):
+        isolated = self.fork()
+        isolated._stream_max_retries = 0
+        isolated._switch_transport = None
+        # A rejected optional routing hint would otherwise cause a second request.
+        isolated._cache_key_rejected = True
+        return isolated
+
     def fork(self) -> "ModelRouter":
         """Independent SDK client and retry breaker for concurrent child runs."""
         cfg = getattr(self._adapter, "_cfg", None)

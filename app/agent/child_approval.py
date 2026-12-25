@@ -26,7 +26,8 @@ class PendingChildApproval:
 
 class ChildApprovalPolicy:
     def __init__(self, policy, requests: queue.Queue, cancel: CancelToken, *,
-                 workspace: Path | None = None, child_run_id: str = "", waiting=None):
+                 workspace: Path | None = None, child_run_id: str = "", waiting=None, wake=None):
+        self.wake = wake
         self.policy, self.requests, self.cancel = policy, requests, cancel
         self.workspace, self.child_run_id = workspace, child_run_id
         self.waiting = waiting if waiting is not None else threading.Event()
@@ -36,6 +37,8 @@ class ChildApprovalPolicy:
                                        self.workspace, self.child_run_id, self.waiting)
         self.waiting.set()
         self.requests.put(request)
+        if self.wake:
+            self.wake()
         try:
             while not request.done.wait(0.02):
                 self.cancel.raise_if_cancelled()

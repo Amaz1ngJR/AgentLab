@@ -1129,6 +1129,24 @@ def _print_run_event(ev: RunEvent, panel_state: dict | None = None) -> None:
         if activity is not None:
             _LIVE_INPUT.composer.update_subagent(ev.payload, activity=activity)
             _LIVE_INPUT.invalidate()
+    if kind in {run_events.SUBAGENT_PROGRESS_REPORT, run_events.SUBAGENT_QUESTION,
+                run_events.SUBAGENT_QUESTION_RESOLVED}:
+        from app.agent.collaboration import display
+        p = ev.payload
+        label = display(f"{p.get('task_id') or '-'} / {p['child_run_id'][-12:]}")
+        if kind == run_events.SUBAGENT_PROGRESS_REPORT:
+            activity = display(p["summary"])
+        elif kind == run_events.SUBAGENT_QUESTION:
+            activity = f"等待主 Agent 答复 · {p['question_id']}"
+        else:
+            status = {"answer": "已答复", "blocked": "阻塞", "cancelled": "取消",
+                      "expired": "超时", "budget_exhausted": "预算不足"}[p["status"]]
+            activity = f"{status} · {p['elapsed_seconds']:.1f}s"
+        if _LIVE_INPUT is not None:
+            _LIVE_INPUT.composer.update_subagent(p, activity=activity)
+            _LIVE_INPUT.invalidate()
+        print(f"  ↳ [{label}] {activity}", flush=True)
+        return
     if kind == run_events.SUBAGENT_PROGRESS:
         return
     if child_event and kind in {

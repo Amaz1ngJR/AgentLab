@@ -51,6 +51,9 @@ _RUN_KIND = {
     "loop_budget_exhausted": ("loop.lifecycle", "failed"),
     "worktree_prepared": ("workspace", "completed"),
     "plan_fallback": ("plan", "failed"),
+    "subagent_progress_report": ("subagent.progress", "completed"),
+    "subagent_question": ("subagent.question", "waiting"),
+    "subagent_question_resolved": ("subagent.question", "completed"),
     "subagent_started": ("subagent", "started"),
     "subagent_completed": ("subagent", "completed"),
 }

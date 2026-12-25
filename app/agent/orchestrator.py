@@ -288,6 +288,10 @@ class Orchestrator:
                                 "timeout_seconds": manager.timeout} if manager is not None else {}),
                         }
                     if manager is not None:
+                        if manager.collaboration:
+                            skill_context += ("独立调查可并行。已知依赖须显式声明，重叠写入合并或串行。"
+                                              "instruction 写明交付物、验证方法及检查证据后才提问的条件。"
+                                              "例：两项独立调查→依赖两者的限定补丁→主级集成验证。")
                         manager.charge_parent_round()
                         skill_context += ("\n委派允许: " + str(manager.allowed) +
                                           "；剩余模型轮次: " + str(manager.rounds_left) +
@@ -470,6 +474,9 @@ class Orchestrator:
                             raise Cancelled("子任务失败，按 fail_fast 停止派发")
                         del planned_running[task_id]
                     manager.deliver(self.messages)
+                    used_decision = manager.process_question(rounds_left)
+                    if rounds_left is not None:
+                        rounds_left -= used_decision
                     for candidate in self.store.all():
                         if len(planned_running) >= min(plan_parallel, manager.max_parallel):
                             break
@@ -510,7 +517,7 @@ class Orchestrator:
                                 timeout_seconds=spec.timeout_seconds - used.get("elapsed_seconds", 0),
                                 output_limit=spec.output_limit, file_scope=list(spec.file_scope),
                                 allowed_tools=saved_tools if saved_tools is not None else (list(spec.tools) if spec.tools else None),
-                                context=json.dumps(deps, ensure_ascii=False), before_start=bind_child,
+                                context=json.dumps(deps, ensure_ascii=False), before_start=bind_child, task_id=task.id,
                             )
                         except (ToolExecutionError, ValueError, TypeError, KeyError) as exc:
                             if "busy:" in str(exc):

@@ -33,6 +33,8 @@ class CancelToken:
         self._next_callback_id = 0
         self._event = threading.Event()
         self._steering: list[str] = []
+        self._steering_revision = 0
+        self._steering_listeners = set()
         self._accepting_steering = True
 
     @property
@@ -76,12 +78,35 @@ class CancelToken:
             if self._cancelled or not self._accepting_steering:
                 return False
             self._steering.append(text)
-            return True
+            self._steering_revision += 1
+            listeners = tuple(self._steering_listeners)
+        for listener in listeners:
+            listener()
+        return True
+
+    def on_steering(self, listener: Callable[[], None]) -> Callable[[], None]:
+        with self._lock:
+            self._steering_listeners.add(listener)
+
+        def unsubscribe():
+            with self._lock:
+                self._steering_listeners.discard(listener)
+        return unsubscribe
 
     @property
     def has_steering(self) -> bool:
         with self._lock:
             return bool(self._steering)
+
+    def pending_steering(self) -> list[str]:
+        with self._lock:
+            return list(self._steering)
+
+    @contextmanager
+    def steering_guard(self) -> Iterator[int]:
+        """Serialize a short snapshot or reply commit with steer(), even across drains."""
+        with self._lock:
+            yield self._steering_revision
 
     def drain_steering(self) -> list[str]:
         with self._lock:

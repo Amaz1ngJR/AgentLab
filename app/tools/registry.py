@@ -462,6 +462,12 @@ class ToolRegistry:
         if deferred is not None:
             deferred.append((self._audit_sink, event))
             return
+        self.deliver_audit(event)
+
+    def deliver_audit(self, event: ToolAuditEvent) -> None:
+        """Deliver an already redacted event on the registry owner's thread."""
+        if self._audit_sink is None:
+            return
         try:
             self._audit_sink(event)
         except Exception:

@@ -1231,6 +1231,12 @@ class AgentSession:
         self.task_store.begin_turn(show_inherited=(mode is not ExecutionMode.DIRECT or resume_task)
                                    and not explicit_process)
         self._prepare_skill_context(user_input)
+        # begin() mutates the snapshot on continuation. Capture only matching
+        # historical hints, before it adds abbreviated copies of today's request.
+        prior = (self.task_snapshot if followup and not self._commit_message_only
+                 and self.task_snapshot.get("workspace") == str(workspace_root().resolve()) else {})
+        previous_goal = prior.get("goal", "")
+        previous_constraints = tuple(prior.get("constraints", ()))
         if not self._commit_message_only:
             if followup or self.opaque_history_lost or self._restore_snapshot:
                 self._turn_guidance += task_snapshot.recovery_hint(self.task_snapshot)
@@ -1376,6 +1382,9 @@ class AgentSession:
             on_event=self._emit_run_event, checkpoint=checkpoint,
             history=self.messages,
         )
+        if manager.collaboration and not self._commit_message_only:
+            manager.collaboration.previous_goal = previous_goal
+            manager.collaboration.remember(previous_constraints)
         if restore_delivery and self._delegation_allowed:
             manager.restore_results(latest_records, messages=self.messages, restore_budget=resume)
         if self._auto_execute_enabled:
@@ -1466,9 +1475,7 @@ class AgentSession:
                 manager.finish()
                 if any(not child.done.is_set() for child in manager.children.values()):
                     self._retiring_managers.append(manager)
-                for key, value in manager.usage.items():
-                    self.last_turn_usage[key] = self.last_turn_usage.get(key, 0) + value
-                    self.cumulative_usage[key] = self.cumulative_usage.get(key, 0) + value
+                manager.settle_usage(self.last_turn_usage, self.cumulative_usage)
             finally:
                 if other_plan:
                     self._restore_merged_plan(other_plan)
@@ -1635,6 +1642,9 @@ class AgentSession:
                 nonlocal tool_context
                 steering = apply_steering(cancel, messages)
                 if steering:
+                    owner = delegated_manager(self.tools)
+                    if owner is not None and owner.collaboration:
+                        owner.collaboration.remember(steering)
                     accepted_steering.extend(steering)
                     for instruction in steering:
                         criteria.update(instruction)
@@ -1656,6 +1666,10 @@ class AgentSession:
                 manager = delegated_manager(self.tools)
                 if manager is not None:
                     manager.deliver(messages)
+                    step_index += manager.process_question(
+                        None if self._auto_execute_enabled else max_steps - step_index)
+                    if manager.collaboration and manager.cancel.has_steering:
+                        steering.extend(consume_steering())
                     manager.charge_parent_round()
                 tools = self._tools_for_task(tool_context, mode="direct")
                 progress_available = bool(tools) and not isolated

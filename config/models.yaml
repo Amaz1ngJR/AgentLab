@@ -6,6 +6,14 @@
 #     prompt cache 等参数统一写在本文件的 profile.params 中；
 #   - 新增模型时：本文件加一个 profile，.env / .env.example 加对应的
 #     <NAME>_BASE_URL 与 <NAME>_API_KEY 两项即可。
+# 父子 Agent 协作。修改后重新加载模型配置，下一次运行生效。
+collaboration:
+  enabled: true                # 是否启用增强协作
+  max_questions_per_child: 3    # 每个子 Agent 最多提问次数
+  max_decisions_per_run: 8      # 整个父运行最多进行多少次协作决策
+  question_timeout_seconds: 60  # 单次提问最长等待多少秒
+  progress_interval_seconds: 10 # 进度汇报合并展示的时间间隔
+
 models:
   codex:
     provider: openai_chatgpt

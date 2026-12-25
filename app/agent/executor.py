@@ -318,7 +318,11 @@ class Executor:
             counters.tool_calls_made += 1
             visited_ids.add(call.id)
             signature = (call.name, json.dumps(call.arguments, sort_keys=True, default=repr))
-            if signature in seen_tool_signatures and not guard.auto_execute:
+            channel = getattr(self._tools, "channel", None)
+            local = channel and call.name in {"ask_parent", "report_progress"}
+            if local:
+                channel.call_id = call.id
+            if not local and signature in seen_tool_signatures and not guard.auto_execute:
                 flush()
                 guard.outcome = TaskOutcome(
                     status=FAILED,
@@ -345,6 +349,9 @@ class Executor:
                     tool_name=call.name, tool_input=call.arguments,
                     tool_output=output, tool_error=True,
                 ))
+                if local and call.name == "ask_parent":
+                    flush()
+                    return guard
                 # 参数错误允许模型在剩余预算内纠正，但不审批、不执行。
                 continue
 
@@ -406,7 +413,9 @@ class Executor:
             if call.name == "wait_agent":
                 binder = delegated_manager(self._tools)
                 if binder is not None:
-                    binder.bind_wait_tool_result(call.id, output, is_error)
+                    if binder.bind_wait_tool_result(call.id, output, is_error):
+                        # A question interrupted this wait. The same IDs can still be live.
+                        seen_tool_signatures.discard(signature)
             if not is_error and call.name not in {"todo_write", "load_skill", "request_user_input"}:
                 counters.successful_tool_calls += 1
             self._emit(RunEvent(
@@ -419,6 +428,16 @@ class Executor:
             # 进程异常(超时/启动失败/PTY 断开)让任务失败。先补齐 tool_result
             # 配对，再返回，否则 assistant 的 tool_use 悬空，Replanner 重试时
             # provider 报错。普通工具错误只回灌给模型，任务在剩余预算内继续。
+            if local and call.name == "ask_parent":
+                tool_results.append(ToolResult(call.id, output, is_error))
+                resulted_ids.add(call.id)
+                flush()
+                if channel.blocker:
+                    guard.outcome = TaskOutcome(
+                        BLOCKED, error=channel.blocker, text=channel.blocker,
+                        model_rounds=model_rounds, tool_calls_made=counters.tool_calls_made,
+                    )
+                return guard
             if process_failure and not guard.auto_execute:
                 tool_results.append(ToolResult(
                     tool_call_id=call.id, output=output, is_error=is_error,
@@ -554,6 +573,12 @@ class Executor:
             manager = delegated_manager(self._tools)
             if manager is not None:
                 manager.deliver(messages)
+                model_rounds += manager.process_question(
+                    None if manager.long_run else max_steps - model_rounds + 1, steering)
+                if manager.collaboration and manager.cancel.has_steering:
+                    updates = apply_steering(cancel, messages)
+                    manager.collaboration.remember(updates)
+                    steering.extend(updates)
                 manager.charge_parent_round()
             if steering:
                 if criteria:
@@ -613,6 +638,8 @@ class Executor:
             if not resp.tool_calls:
                 steering = apply_steering(cancel, messages)
                 if steering:
+                    if manager is not None and manager.collaboration:
+                        manager.collaboration.remember(steering)
                     if criteria:
                         for instruction in steering:
                             criteria.update(instruction)
