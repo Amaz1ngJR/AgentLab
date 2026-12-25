@@ -141,6 +141,20 @@ def check_model_egress(cfg: LLMConfig) -> None:
             raise PermissionError("当前模型外发策略仅允许本机回环地址，已保留原会话。")
 
 
+def _parse_collaboration(settings: object) -> CollaborationConfig:
+    if isinstance(settings, bool):
+        return CollaborationConfig(
+            enabled=settings, event_wait=settings, durable_messages=settings,
+            peer_messages=settings, shared_findings=settings, dynamic_plan=settings,
+        )
+    if not isinstance(settings, dict):
+        raise ValueError("collaboration 必须是布尔值或映射")
+    try:
+        return CollaborationConfig(**settings)
+    except TypeError as exc:
+        raise ValueError("collaboration 包含未知设置") from exc
+
+
 def load_config(profile_name: Optional[str] = None) -> LLMConfig:
     """合并 .env + profile，返回 LLMConfig。
 
@@ -228,15 +242,8 @@ def load_config(profile_name: Optional[str] = None) -> LLMConfig:
     disabled = params.get("disabled_capabilities", [])
     if not isinstance(disabled, list) or not all(isinstance(name, str) for name in disabled):
         raise ValueError("disabled_capabilities 必须是能力名列表")
-    settings = raw.get("collaboration", {})
-    if not isinstance(settings, dict):
-        raise ValueError("collaboration 必须是映射")
-    try:
-        collaboration = CollaborationConfig(**settings)
-    except TypeError as exc:
-        raise ValueError("collaboration 包含未知设置") from exc
     cfg = LLMConfig(
-        collaboration=collaboration,
+        collaboration=_parse_collaboration(raw.get("collaboration", False)),
         provider=profile.provider,
         model=profile.model,
         base_url=base_url,

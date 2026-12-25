@@ -19,6 +19,47 @@ import pytest
 from app.agent.cancel import CancelToken, Cancelled, close_on_cancel
 
 
+@pytest.mark.parametrize("text", [
+    "不要使用 `子 Agent`，请由主助手独自完成", "禁止使用“多 Agent”", "不要再调用 `spawn_agent`",
+    'do not use "subagents"', "without `delegation`", "取消「委派」",
+])
+def test_quoted_object_can_restrict_delegation(text):
+    from app.agent.delegation_policy import delegation_allowed
+    token = CancelToken()
+    assert token.steer(text)
+    assert token.delegation_revoked and not token.cancelled
+    assert not delegation_allowed("auto", text)
+    assert not delegation_allowed("explicit", text, workflow="使用多个 Agent")
+
+
+def test_quoted_object_alone_cannot_grant_delegation():
+    from app.agent.delegation_policy import delegation_allowed
+    assert not delegation_allowed("explicit", "解释一下 `子 Agent`")
+
+
+@pytest.mark.parametrize("text", [
+    "请帮我解释如下代码：\n```text\nstop\n```",
+    "~~~\n停止执行\n不要使用多 Agent\n~~~",
+    "> stop\n> 撤销委派",
+    "示例：“请暂停，停止执行，等我确认”",
+    "请解释 `stop delegating`",
+    'stop "server"',
+    '引用如下：\n"\nstop\n撤销委派\n"',
+])
+def test_steering_examples_are_data(text):
+    token = CancelToken()
+    assert token.steer(text)
+    assert not token.cancelled and not token.delegation_revoked
+    assert token.drain_steering() == [text]
+
+
+@pytest.mark.parametrize("text", ["停止执行，等我确认", "```\nexample\n```\nstop", "> 示例\n请立即停止"])
+def test_stop_outside_examples_cancels(text):
+    token = CancelToken()
+    assert token.steer(text)
+    assert token.cancelled
+
+
 # ── 即时触发 ──────────────────────────────────────────────────────────────────
 
 

@@ -319,7 +319,7 @@ class Executor:
             visited_ids.add(call.id)
             signature = (call.name, json.dumps(call.arguments, sort_keys=True, default=repr))
             channel = getattr(self._tools, "channel", None)
-            local = channel and call.name in {"ask_parent", "report_progress"}
+            local = channel and call.name in channel.names
             if local:
                 channel.call_id = call.id
             if not local and signature in seen_tool_signatures and not guard.auto_execute:
@@ -416,7 +416,9 @@ class Executor:
                     if binder.bind_wait_tool_result(call.id, output, is_error):
                         # A question interrupted this wait. The same IDs can still be live.
                         seen_tool_signatures.discard(signature)
-            if not is_error and call.name not in {"todo_write", "load_skill", "request_user_input"}:
+            if not is_error and not local and call.name not in {
+                    "todo_write", "load_skill", "request_user_input", "list_findings", "publish_finding",
+                    "withdraw_finding", "list_plan_proposals", "apply_plan_patch"}:
                 counters.successful_tool_calls += 1
             self._emit(RunEvent(
                 kind=events.TOOL_COMPLETED, task_id=task.id,
@@ -591,6 +593,8 @@ class Executor:
                 task_context += "\n" + "\n".join(steering)
 
             tools = self._tools_for_task(task_context, mode="task") or None
+            if channel := getattr(self._tools, "channel", None):
+                channel.before_model(messages, self._llm)
             resp, response_text, text_streamed = self._call_model_round(
                 task,
                 messages,

@@ -1115,6 +1115,24 @@ def _print_run_event(ev: RunEvent, panel_state: dict | None = None) -> None:
     避免 RUN_COMPLETED/RUN_FAILED 又重复打印面板。
     """
     kind = ev.kind
+    if kind == "tree_update":
+        p = ev.payload
+        print(f"  ↳ {p['transition']} · {p.get('role') or 'root'} / {p.get('profile') or '默认模型'}"
+              f" · 已用 {p['used']['rounds']} 轮、{p['used']['tools']} 次工具、{p['used']['tokens']} tokens"
+              f" · 冻结 {p['frozen']['tokens']} tokens", flush=True)
+        return
+    if kind == "collaboration_update":
+        from app.agent.collaboration import display
+        p = ev.payload
+        label = {"peer.accepted": "同级消息已接收", "peer.consumed": "同级消息已读",
+                 "peer.waiting": "等待同级回复", "peer.wait_ended": "结束同级等待",
+                 "plan.rejected": "计划变更已拒绝", "plan.superseded": "计划提案已失效",
+                 "peer.undeliverable": "同级消息未送达", "plan.proposed": "计划提案待审核",
+                 "plan.revised": "计划调整", "plan.patched": "计划补丁已提交"}.get(p["transition"], p["transition"])
+        detail = (f"v{p['revision']} · {p['reason']} · 影响任务 {p['affected']} · 原交付仍须按回执核验"
+                  if "revision" in p else f"{p.get('task_id') or '-'} · {p['message_id']}")
+        print(f"  ↳ {label} · {display(detail)}", flush=True)
+        return
     child_event = ev.payload.get("child_event")
     if _LIVE_INPUT is not None and child_event:
         activity = {

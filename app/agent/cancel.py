@@ -6,12 +6,20 @@ Blocking reads can be isolated, but writes must implement cooperative cancellati
 """
 from __future__ import annotations
 
+import re
 import threading
 import contextvars
 from contextlib import contextmanager
 from typing import Callable, Iterator, TypeVar
 
+from app.agent.delegation_policy import delegation_vetoed, instruction_text, read_only_requested
+
 T = TypeVar("T")
+
+# 仅识别独立的停止指令，不把一般补充说明或引用的示例作为撤销。
+_STOP = re.compile(
+    r"(?:^|[，,。！!；;\n])\s*(?:请)?(?:立即|马上|先)?(?:停止(?:执行|运行)?|暂停执行|stop(?: execution)?)"
+    r"\s*(?=$|[，,。！!；;.\n])", re.I)
 
 
 class Cancelled(Exception):
@@ -25,7 +33,8 @@ class Cancelled(Exception):
 class CancelToken:
     """一次性取消标志。cancel() 幂等;cancelled 只读当前状态。"""
 
-    def __init__(self) -> None:
+    def __init__(self, *, write_parent: tuple[CancelToken, int] | None = None) -> None:
+        self._write_parent = write_parent
         self._cancelled = False
         self._reason: str | None = None
         self._lock = threading.RLock()
@@ -34,6 +43,8 @@ class CancelToken:
         self._event = threading.Event()
         self._steering: list[str] = []
         self._steering_revision = 0
+        self._delegation_revoked = False
+        self._read_only = False
         self._steering_listeners = set()
         self._accepting_steering = True
 
@@ -51,11 +62,19 @@ class CancelToken:
         with self._lock:
             if self._cancelled:
                 return
-            self._cancelled = True
-            self._reason = reason
-            self._event.set()
-            callbacks = list(self._callbacks.values())
-            self._callbacks.clear()
+            callbacks = self._cancel_locked(reason)
+        self._notify_cancel(callbacks)
+
+    def _cancel_locked(self, reason):
+        self._cancelled = True
+        self._reason = reason
+        self._event.set()
+        callbacks = list(self._callbacks.values())
+        self._callbacks.clear()
+        return callbacks
+
+    @staticmethod
+    def _notify_cancel(callbacks):
         for callback in callbacks:
             try:
                 callback()
@@ -74,12 +93,20 @@ class CancelToken:
         """Queue user input; only the execution thread may mutate conversation history."""
         if not text.strip():
             raise ValueError("steer input must not be empty")
+        veto = delegation_vetoed(text)
+        read_only = read_only_requested(text)
+        stop = _STOP.search(instruction_text(text))
         with self._lock:
             if self._cancelled or not self._accepting_steering:
                 return False
             self._steering.append(text)
             self._steering_revision += 1
+            # A veto survives mailbox drains and replanning, but the parent may continue.
+            self._delegation_revoked |= veto
+            self._read_only |= read_only
+            callbacks = self._cancel_locked("delegation_revoked") if stop else ()
             listeners = tuple(self._steering_listeners)
+        self._notify_cancel(callbacks)
         for listener in listeners:
             listener()
         return True
@@ -92,6 +119,20 @@ class CancelToken:
             with self._lock:
                 self._steering_listeners.discard(listener)
         return unsubscribe
+
+    @property
+    def read_only(self) -> bool:
+        with self._lock:
+            return self._read_only
+
+    def restrict_to_read_only(self) -> None:
+        with self._lock:
+            self._read_only = True
+
+    @property
+    def delegation_revoked(self) -> bool:
+        with self._lock:
+            return self._delegation_revoked
 
     @property
     def has_steering(self) -> bool:
@@ -107,6 +148,34 @@ class CancelToken:
         """Serialize a short snapshot or reply commit with steer(), even across drains."""
         with self._lock:
             yield self._steering_revision
+
+    @property
+    def steering_revision(self) -> int:
+        with self._lock:
+            return self._steering_revision
+
+    @contextmanager
+    def write_guard(self) -> Iterator[None]:
+        """Order publication against parent steering even before callbacks reach a worker."""
+        if self._write_parent is None:
+            with self.steering_guard():
+                self.raise_if_cancelled()
+                yield
+            return
+        parent, revision = self._write_parent
+        with parent.write_guard():
+            parent.check_revision(revision)
+            if parent.read_only or parent.delegation_revoked:
+                raise Cancelled("子任务写入授权已失效", reason="instructions_changed")
+            with self.steering_guard():
+                self.raise_if_cancelled()
+                yield
+
+    def check_revision(self, expected: int) -> None:
+        with self.steering_guard() as current:
+            self.raise_if_cancelled()
+            if current != expected or self._steering:
+                raise Cancelled("指令已更新，旧计划暂停，需重新评估", reason="instructions_changed")
 
     def drain_steering(self) -> list[str]:
         with self._lock:

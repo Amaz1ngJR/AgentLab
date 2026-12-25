@@ -62,8 +62,10 @@ class RestrictedToolRegistry(ToolRegistry):
     """执行前再次限制工具、调用次数和写入路径，不依赖模型遵守提示。"""
 
     def __init__(self, source: ToolRegistry, allowed: set[str], *, max_calls: int = 60,
-                 workspace: Path | None = None, file_scope: tuple[str, ...] = (), channel=None):
+                 workspace: Path | None = None, file_scope: tuple[str, ...] = (), channel=None,
+                 check_write=None):
         super().__init__(audit_sink=channel.audits.put if channel else None)
+        self._check_write = check_write
         self.channel = channel
         if channel:
             channel.bind(self)
@@ -76,7 +78,7 @@ class RestrictedToolRegistry(ToolRegistry):
         self.file_scope = file_scope
 
     def get(self, name: str) -> Tool | None:
-        if self.channel and name in {"report_progress", "ask_parent"}:
+        if self.channel and name in self.channel.names:
             return super().get(name)
         return self._source.get(name) if name in self._allowed else None
 
@@ -103,8 +105,15 @@ class RestrictedToolRegistry(ToolRegistry):
             paths = [args.get("path") or "."]
         else:
             return False
-        return any(not (self.workspace / Path(path).expanduser()).resolve().is_relative_to(self.workspace)
-                   for path in paths)
+        for path in paths:
+            target = (self.workspace / Path(path).expanduser()).resolve()
+            if not target.is_relative_to(self.workspace):
+                return True
+            if (self.channel and self.channel.tree and self.file_scope and
+                    self.channel.tree.nodes[self.channel.sid]["depth"] == 2 and
+                    not any(target.is_relative_to((self.workspace / scope).resolve()) for scope in self.file_scope)):
+                return True
+        return False
 
     def _record_read(self, name, args, result):
         if name in {"read_file", "read_files", "code_search", "list_dir"} and not result[1]:
@@ -116,6 +125,8 @@ class RestrictedToolRegistry(ToolRegistry):
                 sort_keys=True, ensure_ascii=False).encode()).hexdigest())
 
     def parallel_allowed(self, name, args):
+        if self.channel and self.channel.tree:
+            return False  # Recheck authorization at each actual tool boundary.
         return (name in self._allowed and not self._read_path_error(name, args)
                 and getattr(self._source, "parallel_allowed", lambda name, args: True)(name, args))
 
@@ -147,7 +158,11 @@ class RestrictedToolRegistry(ToolRegistry):
                 cancel: CancelToken | None = None):
         if cancel is not None:
             cancel.raise_if_cancelled()
-        if self.channel and name in {"ask_parent", "report_progress"}:
+        if self.channel and self.channel.tree:
+            if self.calls >= self.max_calls:
+                raise Cancelled("budget_exhausted: tool call limit")
+            self.channel.tree.tool(self.channel.sid)
+        if self.channel and name in self.channel.names:
             if self.calls >= self.max_calls:
                 raise Cancelled("budget_exhausted: tool call limit")
             self.calls += 1
@@ -183,6 +198,11 @@ class RestrictedToolRegistry(ToolRegistry):
         if name == "shell" and self.file_scope:
             return "shell is unavailable with file_scope; use scoped file tools", True
         self.calls += 1
+        if name in {"write_file", "edit_file", "apply_patch", "shell"}:
+            if cancel is not None and cancel.read_only:
+                return "本次任务仅允许只读操作", True
+            if self._check_write:
+                self._check_write()
         result = self._source.execute(name, args, approved_action=approved_action, cancel=cancel)
         self._record_read(name, args, result)
         return result
@@ -337,11 +357,11 @@ class SubagentRuntimeFactory:
             workspace=workspace, file_scope=spec.file_scope, channel=self.channel,
         )
         if self.channel:
-            allowed.update(("report_progress", "ask_parent"))
+            allowed.update(self.channel.names)
         started = time.monotonic()
 
         def forward(event):
-            if self.channel and event.tool_name in {"ask_parent", "report_progress"}:
+            if self.channel and event.tool_name in self.channel.names:
                 return  # 专用事件与脱敏审计由父级统一转发。
             if event.kind == "message_delta" and event.text and self.first_visible_seconds is None:
                 self.first_visible_seconds = time.monotonic() - started
@@ -366,11 +386,13 @@ class SubagentRuntimeFactory:
                 ContextCompressor(model), on_event=forward,
             )
 
+        delegation = ("仅可通过 request_subtasks 委派一次只读调查，不得扩权、合并或推送。"
+                      if self.channel and self.channel.can_delegate else "不得创建子 Agent、扩权、合并或推送。")
         child = Orchestrator(
             llm=model, tools=child_tools,
             approval=DenyAll() if spec.read_only else _fresh_approval(self.approval),
             system=(f"{self.parent_system}\n\n【子 Agent 约束】\n"
-                    f"角色: {spec.role}。只完成委派目标，不得创建子 Agent、扩权、合并或推送。\n"
+                    f"角色: {spec.role}。只完成委派目标，{delegation}\n"
                     f"工作区: {workspace}\n结果应列出发现、证据、验证结果与未解决问题。\n"
                     f"实际可用工具: {', '.join(sorted(allowed)) or '无'}。\n"
                     + CHILD_GUIDANCE),

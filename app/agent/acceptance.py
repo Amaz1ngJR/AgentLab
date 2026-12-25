@@ -7,6 +7,7 @@ import shlex
 from dataclasses import dataclass, field
 from pathlib import Path
 
+from app.agent.delegation_policy import read_only_requested
 from app.agent.task_snapshot import _version
 
 
@@ -74,12 +75,14 @@ class Acceptance:
     def snapshot(self):
         return {k: v for k, v in vars(self).items() if k != "attempted_correction"}
 
+    def restrict_to_read_only(self):
+        self.read_only = True
+        self.change = self.tests = False
+
     def update(self, request):
         text = request.strip().lower().partition("```")[0].partition("[pasted text")[0]
-        if re.search(r"只读分析|只(?:需|要)?(?:解释|分析)|(?:禁止|不要|不允许)修改(?:代码|文件)?(?:$|[，,。；;\s])|"
-                     r"do not (?:edit|modify)|read.only analysis", text):
-            self.read_only = True
-            self.change = self.tests = False
+        if read_only_requested(request):
+            self.restrict_to_read_only()
             return
         if self.read_only or text.startswith(("如何", "怎么", "为什么", "解释", "how ", "why ", "请解释")):
             return

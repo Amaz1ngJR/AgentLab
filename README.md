@@ -161,12 +161,49 @@ agentlab -w . --image ./error.png -p "分析截图中的报错，给出排查步
 
 ### 子 Agent 进度与提问
 
-在 [config/models.yaml](config/models.yaml) 将顶层 `collaboration.enabled` 改为 `true`，重新加载配置后发起新的多 Agent 任务。默认关闭。支持隔离决策的父模型可为受管理子任务提供两个工具。
+[config/models.yaml](config/models.yaml) 中的 `collaboration: true` 为所有模型开启父子协作、同级通信、发现共享和动态计划，并将协作消息保存在本地数据库。设为 `false` 或省略此项即可关闭。重新加载配置后对新任务生效。旧版分项配置仍然有效。
+
+支持隔离决策的父模型可为受管理子任务提供两个工具。
 
 - `report_progress` 上报进展。终端每 10 秒合并展示，结束前刷新最后一条，不消耗父模型轮次。
 - `ask_parent` 在当前工作区等待答复。每个子运行最多提问 3 次，父级每轮运行最多决策 8 次，每次占用一个模型轮次并保留收尾额度。等待上限默认 60 秒。
 
-答复不能扩大权限。阻塞或超时会结束本次尝试，已有改动保留并按原有流程验证。关闭开关即可停用，未决问题不会跨进程重放。详见[协作方案与验证记录](docs/agent_collaboration.md)。
+答复不能扩大权限。阻塞或超时会结束本次尝试，已有改动保留并按原有流程验证。未决问题不会跨进程重放。
+
+### 运行树与角色模型（可选）
+
+`collaboration: true` 仍然使用单层委派和同模型 fork，不自动启用嵌套或切换模型。需要全局预算时，将这个布尔值替换为下面的映射，重新加载配置。建议先验证单层账本，然后单独打开角色路由或嵌套。
+
+```yaml
+collaboration:
+  enabled: true
+  event_wait: true
+  durable_messages: true
+  peer_messages: true
+  shared_findings: true
+  dynamic_plan: true
+  nested_agents: false         # 是否允许计划授权只读协调者继续委派
+  role_routing: false          # 是否按角色选择模型
+  role_profiles: {}            # 各角色可选的本机模型配置名，按优先顺序排列
+  tree_budget:
+    enabled: true              # 是否启用整棵运行树的共享预算
+    max_depth: 2               # 最大委派深度，根为 0
+    max_agents_total: 8        # 最多接受的子运行次数，包含重试
+    max_running: 4             # 整棵树最多同时执行的子任务数
+    max_per_model: 4           # 每个模型配置最多同时发送的请求数
+    max_model_rounds: 48       # 整棵树最多使用的模型轮次
+    max_tool_calls: 160        # 整棵树最多调用工具的次数
+    max_total_tokens: 120000   # 输入和输出合计的 token 预算
+    timeout_seconds: 900       # 整棵树最长运行秒数
+    reserve_root_rounds: 4     # 为主 Agent 收尾保留的模型轮次
+    reserve_root_tools: 8      # 为主 Agent 验证保留的工具调用次数
+    reserve_root_tokens: 12000 # 为主 Agent 收尾保留的 token 数
+    strict_tokens: false       # 是否拒绝无法证明请求上界的模型
+```
+
+开启 `nested_agents` 还需要 `dynamic_plan`，并在执行计划中同时声明 `execution.allow_nested_subagents: true` 和对应 `subagent.can_delegate: true`。只读 `research` 协调者可通过 `request_subtasks` 一次申请一至两个只读 `research` / `reviewer` 叶子。写入、测试命令和最终交付验证仍由根级控制。
+
+开启 `role_routing` 后，可将 `role_profiles` 设为例如 `{research: [local_a], reviewer: [local_b, local_a]}`，名称须换成真实配置。未配置的角色沿用父模型；候选全部不可用时不回退到其他模型。跨配置路由首版只支持双方均为本机回环地址的受批准配置。默认 token 预留包含估算，**不是硬限额**。详见[第四阶段验收与限制](docs/agent_collaboration_phase4_validation.md)。
 
 ### 继续之前的工作
 

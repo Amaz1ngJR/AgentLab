@@ -104,6 +104,12 @@ class TaskStore:
         """把整个任务列表替换为新列表。todo_write 调它来同步状态。"""
         self._tasks = list(tasks)
 
+    def install_candidate(self, candidate: "TaskStore") -> None:
+        """Publish an already committed graph, retaining live executor references."""
+        old = {task.id: task for task in self._tasks}
+        self._tasks = [old[t.id] if old.get(t.id) == t else t for t in candidate._tasks]
+        self._inherited_tasks = candidate._inherited_tasks
+
     def all(self) -> list[Task]:
         """返回任务的深拷贝快照(避免外部修改影响内部状态)。"""
         return copy.deepcopy(self._tasks)
@@ -130,6 +136,10 @@ class TaskStore:
             if task.status not in (FAILED, IN_PROGRESS):
                 continue
             if task.recovered_by:
+                continue
+            if task.execution.get("executor") == "tree_leaf":
+                task.status = BLOCKED
+                task.error = "interrupted tree leaf; explicit new attempt required"
                 continue
             if task.execution.get("executor") == "subagent":
                 spec = task.execution.get("subagent") or {}

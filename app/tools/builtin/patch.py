@@ -9,9 +9,10 @@ import threading
 import time
 
 from app.config.loader import workspace_root
+from app.agent.cancel import Cancelled
 from app.agent.recovery_git import check_recovery_file_change
 from app.tools.registry import Tool, ToolExecutionError
-from app.tools.builtin.files import atomic_write_text, read_text_preserving
+from app.tools.builtin.files import atomic_write_text, file_write_guard, read_text_preserving
 
 _LOCK = threading.RLock()
 
@@ -225,10 +226,10 @@ def apply_patch(args: dict) -> str:
                 if _current(change) != change.before:
                     raise ToolExecutionError(f"file changed during patch: {change.path}")
                 if change.after is None:
-                    with check_recovery_file_change(change.path, None):
+                    with check_recovery_file_change(change.path, None), file_write_guard():
                         change.path.unlink()
                 else:
-                    atomic_write_text(change.path, change.after, permissions=change.mode)
+                    atomic_write_text(change.path, change.after, permissions=change.mode, cancellable=True)
                 applied.append(change)
         except Exception as exc:
             failed = []
@@ -243,6 +244,8 @@ def apply_patch(args: dict) -> str:
                         atomic_write_text(change.path, change.before, permissions=change.mode)
                 except Exception:
                     failed.append(str(change.path))
+            if isinstance(exc, Cancelled) and not failed:
+                raise
             raise ToolExecutionError(f"patch failed: {exc}; rollback incomplete: {failed}" if failed
                                      else f"patch failed; completed writes rolled back: {exc}") from exc
     ended = time.perf_counter()

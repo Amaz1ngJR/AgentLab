@@ -12,6 +12,7 @@ from app.models.capabilities import CapabilityCache
 from app.models.openai_adapter import _repair_responses_tool_pairs
 from app.models.provider_retry import call_with_retry, classify_provider_error
 from app.models.request_audit import emit_request_event, request_usage_fields, start_request
+from app.agent.tree_meter import check_send, native_usage, sending
 from app.util.redact import redact
 
 
@@ -111,10 +112,12 @@ def compact_responses(adapter, messages, *, system, cancel=None, timeout=None):
             return _compact_once(adapter, messages, system=system, cancel=cancel, timeout=timeout,
                                  dedicated=dedicated)
         except _UnsupportedCompactEndpoint:
+            if sending():
+                raise
             dedicated = False
             return _compact_once(adapter, messages, system=system, cancel=cancel, timeout=timeout,
                                  dedicated=False)
-    return call_with_retry(attempt, max_retries=1, cancel=cancel)
+    return call_with_retry(attempt, max_retries=0 if sending() else 1, cancel=cancel)
 
 
 class _UnsupportedCompactEndpoint(NativeCompactionError):
@@ -161,6 +164,7 @@ def _compact_once(adapter, messages, *, system, cancel, timeout, dedicated):
                 audit.update(client_request_id=client_id, sent_input_items=len(items), request_submitted=False)
                 headers = {**headers, "X-Client-Request-Id": client_id}
             send = client.responses.with_streaming_response.compact if dedicated else client.responses.create
+            check_send()
             with send(**params, extra_headers=headers) as stream, close_on_cancel(cancel, stream):
                 if audit is not None:
                     audit["request_submitted"] = True
@@ -172,8 +176,10 @@ def _compact_once(adapter, messages, *, system, cancel, timeout, dedicated):
                     # The SDK output union can misclassify retained input_text as
                     # assistant output. Replay the JSON items without coercion.
                     output = stream.json().get("output")
-                    if audit is not None:
+                    if audit is not None or sending():
                         result = stream.parse()
+                        native_usage(getattr(result, "usage", None))
+                    if audit is not None:
                         audit.update(response_id=getattr(result, "id", None),
                                      **request_usage_fields(getattr(result, "usage", None), provider="openai"))
                     if not isinstance(output, list) or not all(isinstance(item, dict) for item in output):
@@ -246,6 +252,7 @@ def _collect_compaction(stream, adapter, audit, cancel):
         elif event.type == "response.output_item.done":
             items[event.output_index] = event.item
         elif event.type == "response.completed" and event.response.status == "completed":
+            native_usage(getattr(event.response, "usage", None))
             if audit is not None:
                 usage = getattr(event.response, "usage", None)
                 audit.update(response_id=getattr(event.response, "id", None),

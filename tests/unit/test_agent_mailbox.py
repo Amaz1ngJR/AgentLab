@@ -50,6 +50,30 @@ def test_cancel_and_progress():
     assert box.drain({"b"})[1]["b"] == ("99", 100)
 
 
+@pytest.mark.parametrize("setting", ["collaboration: true", "collaboration: false", ""])
+def test_collaboration_switch(tmp_path, monkeypatch, setting):
+    from app.config import loader
+    monkeypatch.setattr(loader, "CONFIG_DIR", tmp_path)
+    (tmp_path / "models.yaml").write_text(f"models: {{test: {{model: demo}}}}\n{setting}")
+    config = loader.load_config("test").collaboration
+    if setting == "collaboration: true":
+        assert config == CollaborationConfig(
+            enabled=True, event_wait=True, durable_messages=True,
+            peer_messages=True, shared_findings=True, dynamic_plan=True,
+        )
+    else:
+        assert config == CollaborationConfig()
+
+
+@pytest.mark.parametrize("setting", ['"false"', "1", "null", "{unknown: true}", "{peer_messages: true}"])
+def test_invalid_collaboration_settings(tmp_path, monkeypatch, setting):
+    from app.config import loader
+    monkeypatch.setattr(loader, "CONFIG_DIR", tmp_path)
+    (tmp_path / "models.yaml").write_text(f"models: {{test: {{model: demo}}}}\ncollaboration: {setting}")
+    with pytest.raises(ValueError, match="collaboration|横向协作"):
+        loader.load_config("test")
+
+
 def test_config_from_yaml(tmp_path, monkeypatch):
     from app.config import loader
     monkeypatch.setattr(loader, "CONFIG_DIR", tmp_path)

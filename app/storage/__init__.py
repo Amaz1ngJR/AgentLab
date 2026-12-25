@@ -18,6 +18,7 @@ from typing import Any, Optional
 
 from app.storage.loop_store import init_loop_tables
 from app.storage.collaboration_store import CollaborationStore
+from app.storage.run_tree_store import DDL as TREE_DDL, RunTreeStore
 from app.protocol.envelopes import EventEnvelope
 from app.protocol.items import TurnItem
 from app.protocol.models import TurnRecord
@@ -269,7 +270,7 @@ def _safe_message_for_storage(message: dict[str, Any]) -> dict[str, Any]:
     return safe
 
 
-class Storage(CollaborationStore):
+class Storage(CollaborationStore, RunTreeStore):
     """SQLite 存储接口。每次操作自动提交。"""
 
     def __init__(self, db_path: Optional[Path] = None):
@@ -311,6 +312,10 @@ class Storage(CollaborationStore):
         # 放在单独模块里建,避免主 _SCHEMA 越来越长。无 loop 功能时这些表只是空着。
         init_loop_tables(self._con)
         self._init_collaboration()
+        with self._tx() as con:
+            con.execute("BEGIN")
+            for statement in TREE_DDL:
+                con.execute(statement)
 
     @property
     def conn(self) -> sqlite3.Connection:
@@ -408,6 +413,9 @@ class Storage(CollaborationStore):
         """
         with self._tx() as con:
             con.execute("DELETE FROM runtime_events WHERE thread_id=?", (session_id,))
+            con.execute("DELETE FROM collaboration_findings WHERE session_id=?", (session_id,))
+            for table in ("run_tree_nodes", "budget_leases", "budget_entries", "run_tree_heads"):
+                con.execute(f"DELETE FROM {table} WHERE session_id=?", (session_id,))
             con.execute("DELETE FROM collaboration_events WHERE session_id=?", (session_id,))
             con.execute("DELETE FROM collaboration_runs WHERE session_id=?", (session_id,))
             con.execute("DELETE FROM child_runs WHERE session_id=?", (session_id,))
@@ -870,7 +878,7 @@ class Storage(CollaborationStore):
     def save_delegation_checkpoint(self, session_id: str, *, messages: list[dict],
                                    tasks: list[dict], records: list[dict],
                                    model_route: tuple[str, str] | None = None,
-                                   collaboration_event: dict | None = None) -> int | None:
+                                   collaboration_event: dict | None = None, tree_entry=None) -> int | None:
         """Commit parent evidence, DAG/child associations and reservations together."""
         with self._tx() as con:
             seq = None
@@ -878,6 +886,8 @@ class Storage(CollaborationStore):
                 seq, inserted = self._append_event(con, session_id, collaboration_event)
                 if not inserted:
                     return seq
+            if tree_entry is not None:
+                self._save_tree(con, session_id, tree_entry)
             self.save_messages(session_id, messages, model_route=model_route)
             self.save_tasks(session_id, tasks)
             self.save_child_runs(session_id, records)

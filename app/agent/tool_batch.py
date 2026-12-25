@@ -154,6 +154,8 @@ class ToolCallBatch:
             return "[denied] 本轮不允许使用该工具。", False
         if call.id in self.futures:
             return self._get(call)
+        if call.name == "publish_finding" and hasattr(self.tools, "publish_once"):
+            return self.tools.publish_once(call, approved_action=approved_action, cancel=cancel)
         capacity = min(self.limit, getattr(self.tools, "parallel_capacity", lambda: self.limit)())
         group = [call]
         if capacity > 1 and self.eligible(call):

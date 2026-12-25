@@ -647,6 +647,8 @@ def test_running_and_cancelling_writer_blocks_commands_but_not_reads_or_polling(
     ("explicit", "继续", True),
     ("off", "继续", False),
     ("auto", "不要使用子 agent，继续", False),
+    ("auto", "继续，禁止使用 `subagents`", False),
+    ("auto", "继续，不要修改文件！", False),
 ])
 def test_task_resume_saved_writer_uses_authorization_and_never_replays(git_repo, policy, goal, completed):
     from dataclasses import asdict
@@ -751,6 +753,72 @@ def test_child_deadline_includes_queued_approval_wait(git_repo):
     assert not (m.children[sid].worktree.path / "child.txt").exists()
     assert not (git_repo / "child.txt").exists()
     m.finish()
+
+
+@pytest.mark.parametrize("shared", [False, True])
+def test_steering_during_approval_invalidates_delivery(git_repo, shared):
+    m = make_manager(git_repo)
+
+    class ChangeDuringApproval(AutoApprove):
+        def request_tool(self, tool, action, args):
+            if action == "integrate_agent":
+                assert m.cancel.steer("只读分析，不要修改文件。")
+            return ApprovalResult(True)
+
+    try:
+        sid = m.spawn("create", role="executor", file_scope=["child.txt"],
+                      workspace_mode="shared" if shared else "worktree")["child_run_id"]
+        assert m.wait([sid], 3)["agents"][0]["status"] == "succeeded"
+        before = m.snapshot(sid)["delivery_status"]
+        m.approval = ChangeDuringApproval()
+        with pytest.raises(ToolExecutionError, match="交付授权已变更"):
+            m.integrate(sid, ["test -f child.txt"], adopt_current=shared)
+        assert m.cancel.read_only and not m.cancel.cancelled
+        assert m.snapshot(sid)["delivery_status"] == before
+        assert (git_repo / "child.txt").exists() == shared
+    finally:
+        m.finish()
+
+
+@pytest.mark.parametrize("when", ["before_check", "after_check", "veto", "read_only", "deadline"])
+def test_integration_rechecks_authorization_before_apply(git_repo, monkeypatch, when):
+    import subprocess
+    import time
+    from app.agent.cancel import Cancelled
+
+    m = make_manager(git_repo)
+    real_run = subprocess.run
+    applied = []
+
+    def run(cmd, *args, **kwargs):
+        check = cmd[:3] == ["git", "apply", "--check"]
+        if check and when == "before_check":
+            assert m.cancel.steer("停止执行，等我确认")
+        if cmd[:3] == ["git", "apply", "--binary"]:
+            applied.append(cmd)
+        result = real_run(cmd, *args, **kwargs)
+        if check:
+            if when == "after_check":
+                assert m.cancel.steer("停止执行，等我确认")
+            elif when == "deadline":
+                m.deadline = time.monotonic() - 1
+            elif when in {"veto", "read_only"}:
+                assert m.cancel.steer("取消委派" if when == "veto" else "只读分析，不要修改文件")
+                m.cancel.drain_steering()
+        return result
+
+    try:
+        sid = spawn_isolated(m, "create", role="executor", file_scope=["child.txt"])["child_run_id"]
+        assert m.wait([sid], 3)["agents"][0]["status"] == "succeeded"
+        monkeypatch.setattr(subprocess, "run", run)
+        changed = when in {"veto", "read_only"}
+        with pytest.raises(ToolExecutionError if changed else Cancelled):
+            m.integrate(sid, ["test -f child.txt"])
+        assert not applied and not (git_repo / "child.txt").exists()
+        assert m.snapshot(sid)["delivery_status"] == "pending_review"
+        assert m.cancel.cancelled is not changed
+    finally:
+        m.finish()
 
 
 @pytest.mark.parametrize("expire_at", ["verification", "approval"])

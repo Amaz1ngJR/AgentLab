@@ -67,6 +67,30 @@ def test_write_failure_rolls_back_completed_files(tmp_path, monkeypatch):
     assert (tmp_path / "a").read_text() == "old\n" and not (tmp_path / "b").exists()
 
 
+@pytest.mark.parametrize("second", ["*** Delete File: b", "*** Update File: b\n@@\n-old\n+new"])
+def test_cancel_before_second_change_rolls_back_first(tmp_path, monkeypatch, second):
+    from app.agent.cancel import CancelToken, Cancelled
+    from app.tools.builtin import patch as module
+
+    token = CancelToken()
+    tools = ToolRegistry()
+    tools.register(APPLY_PATCH)
+    for name in ("a", "b"):
+        (tmp_path / name).write_text("old\n")
+    original = module.atomic_write_text
+
+    def write(path, value, **kwargs):
+        original(path, value, **kwargs)
+        if path.name == "a" and value == "new\n":
+            token.cancel()
+
+    monkeypatch.setattr(module, "atomic_write_text", write)
+    args = patch("*** Update File: a\n@@\n-old\n+new\n" + second)
+    with use_workspace_root(tmp_path), pytest.raises(Cancelled):
+        tools.execute("apply_patch", args, approved_action="apply_patch", cancel=token)
+    assert all((tmp_path / name).read_text() == "old\n" for name in ("a", "b"))
+
+
 def test_child_patch_checks_move_destination_before_writing(tmp_path):
     from app.agent.subagent_runtime import RestrictedToolRegistry
     tools = ToolRegistry()

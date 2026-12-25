@@ -119,6 +119,27 @@ def test_direct_and_task_can_spawn_wait_and_consume_result(orchestrate):
     assert "spawn_agent" not in [t.name for t in session.tools.all()]
 
 
+@pytest.mark.parametrize("update", ["不要使用多 Agent，请由主助手独自完成", "取消委派", "without subagents"])
+def test_steering_revokes_delegation_after_drain(tmp_path, update):
+    m = manager(tmp_path)
+    tools = DelegationRegistry(registry(), m)
+    try:
+        assert tools.get("spawn_agent")
+        assert m.cancel.steer(update)
+        assert m.cancel.drain_steering() == [update]
+        assert not m.cancel.cancelled and not m.allowed
+        assert not tools.get("spawn_agent")
+        assert "spawn_agent" not in [s["name"] for s in tools.schemas_for_task("调查")]
+        assert tools.execute("spawn_agent", {"instruction": "test"})[1]
+        with pytest.raises(ToolExecutionError, match="disabled"):
+            m.spawn("test")
+        before = m.tools_left
+        assert tools.execute("read_file", {"path": "a.py"}) == ("read", False)
+        assert m.tools_left == before - 1
+    finally:
+        m.finish()
+
+
 def test_off_rejects_tool_even_if_replayed(tmp_path):
     m = manager(tmp_path)
     m.allowed = False

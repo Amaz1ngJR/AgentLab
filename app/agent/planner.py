@@ -116,7 +116,8 @@ class Planner:
             obj = _extract_json(getattr(resp, "text", "") or "")
             execution_plan = parse_execution_plan(obj, goal, budget_defaults=self.budget_defaults) if obj else None
             if execution_plan is not None:
-                errors = validate_execution_plan(execution_plan, max_steps=self.max_child_steps)
+                errors = validate_execution_plan(execution_plan, max_steps=self.max_child_steps,
+                                                 allow_nested=getattr(self, "allow_nested", False))
                 self.last_diagnostics = list(errors)
                 tasks = [item.task for item in execution_plan.tasks] if not errors else []
             else:

@@ -106,7 +106,7 @@ def parse_execution_plan(obj: dict[str, Any], goal: str, *,
         max_parallel=max(1, _int(raw_policy.get("max_parallel"), 2)),
         merge_policy=_as_str(raw_policy.get("merge_policy")) or "manual",
         failure_policy=_as_str(raw_policy.get("failure_policy")) or "block_dependents",
-        allow_nested_subagents=bool(raw_policy.get("allow_nested_subagents", False)),
+        allow_nested_subagents=raw_policy.get("allow_nested_subagents") is True,
     )
     raw_tasks = obj.get("tasks")
     if not isinstance(raw_tasks, list):
@@ -129,6 +129,8 @@ def parse_execution_plan(obj: dict[str, Any], goal: str, *,
         task.execution = {"executor": executor}
         if spec is not None:
             task.execution["subagent"] = asdict(spec)
+            if raw["subagent"].get("can_delegate") is True:
+                task.execution["can_delegate"] = True
         planned.append(PlannedTask(task=task, executor=executor, subagent=spec))
     return ExecutionPlan(version=version, goal=goal, policy=policy, tasks=planned)
 
@@ -140,6 +142,7 @@ def validate_execution_plan(
     max_subagents: int = 8,
     max_parallel: int = 4,
     max_steps: int = 32,
+    allow_nested: bool = False,
 ) -> list[str]:
     errors: list[str] = []
     if plan.version not in {0, 1}:
@@ -152,7 +155,7 @@ def validate_execution_plan(
         errors.append("merge_policy 必须为 manual")
     if plan.policy.failure_policy not in {"block_dependents", "fail_fast"}:
         errors.append("failure_policy 必须为 block_dependents/fail_fast")
-    if plan.policy.allow_nested_subagents:
+    if plan.policy.allow_nested_subagents and not allow_nested:
         errors.append("不支持嵌套子 Agent")
     ids = {item.task.id for item in plan.tasks}
     subagent_ids: set[str] = set()
@@ -173,6 +176,10 @@ def validate_execution_plan(
         if spec is None:
             errors.append(f"任务 {item.task.id} 缺少 subagent 定义")
             continue
+        if item.task.execution.get("can_delegate") and not (
+                allow_nested and plan.policy.allow_nested_subagents and spec.read_only
+                and spec.role == "research" and spec.workspace_mode == "shared"):
+            errors.append("仅允许计划显式授权的共享只读 research 协调者继续委派")
         if spec.subagent_id in subagent_ids:
             errors.append(f"重复的 subagent_id: {spec.subagent_id}")
         subagent_ids.add(spec.subagent_id)

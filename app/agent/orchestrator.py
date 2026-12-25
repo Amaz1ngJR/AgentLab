@@ -233,6 +233,10 @@ class Orchestrator:
         auto_execute=True 时免审批、持续重试瞬时网络故障，并执行完全部计划任务。
         """
         cancel = cancel or CancelToken()
+        if delegated_manager(self._tools) is None:
+            from app.agent.delegation_policy import read_only_requested
+            if read_only_requested(goal):
+                cancel.restrict_to_read_only()
         self._run_seq += 1
         self.last_run_usage = {"input_tokens": 0, "output_tokens": 0}
         self.last_run_status = ""
@@ -243,7 +247,14 @@ class Orchestrator:
         self._auto_execute_requested = auto_execute
         if resume:
             # resume 模式:保留已有任务,把中断/失败的任务重置后继续推进
-            reset_count = self.store.reset_for_resume()
+            manager = delegated_manager(self._tools)
+            edits = manager.group.plan if manager and manager.group else None
+            retry_ids = [t.id for t in self.store.all() if t.status in {FAILED, "in_progress"}
+                         and t.execution.get("executor") == "subagent" and not t.recovered_by
+                         and t.execution.get("subagent", {}).get("read_only") is True
+                         and t.execution.get("retries", 0) < t.execution["subagent"].get("retry_limit", 0)] if edits else []
+            reset_count = (edits.revise(lambda store: store.reset_for_resume(), "恢复只读重试", retry_ids)
+                           if retry_ids else self.store.reset_for_resume())
             if reset_count > 0:
                 self._emit(RunEvent(
                     kind=events.RUN_STARTED,
@@ -259,6 +270,7 @@ class Orchestrator:
             self.last_actual_model = m
 
         # ── 1. 规划 ──────────────────────────────────────────────────────────
+        plan_revision = cancel.steering_revision
         self._planner.last_usage = {"input_tokens": 0, "output_tokens": 0}
         self._planner.last_actual_model = None
         self._planner.last_diagnostics = []
@@ -281,6 +293,11 @@ class Orchestrator:
                 else:
                     manager = delegated_manager(self._tools)
                     if isinstance(self._planner, Planner):
+                        self._planner.allow_nested = bool(manager and manager.tree and manager.tree.settings.nested_agents)
+                        if self._planner.allow_nested:
+                            skill_context += ("\n仅在有独立调查分支时，可显式设置 execution.allow_nested_subagents=true，"
+                                              "给共享只读 research 的 subagent 设置 can_delegate=true。"
+                                              "协调者须为只读叶子和自身收尾预留足够模型轮次及工具额度。")
                         self._planner.max_child_steps = self._max_steps
                         self._planner.budget_defaults = {
                             "max_steps": min(self._max_task_steps, self._max_steps),
@@ -292,21 +309,35 @@ class Orchestrator:
                             skill_context += ("独立调查可并行。已知依赖须显式声明，重叠写入合并或串行。"
                                               "instruction 写明交付物、验证方法及检查证据后才提问的条件。"
                                               "例：两项独立调查→依赖两者的限定补丁→主级集成验证。")
-                        manager.charge_parent_round()
-                        skill_context += ("\n委派允许: " + str(manager.allowed) +
-                                          "；剩余模型轮次: " + str(manager.rounds_left) +
-                                          "；父子共用单任务轮次上限: " + str(manager.task_rounds) +
-                                          "；剩余工具调用预算: " + str(manager.tools_left) +
-                                          "；共享时间预算（秒）: " + str(manager.timeout) +
-                                          "；省略子预算时继承父配置，派发时分配剩余额度" +
-                                          "；有效工具: " + ", ".join(sorted(t.name for t in self._tools.all())))
-                    plan = self._planner.create_plan(
-                        goal,
-                        context=skill_context,
-                        on_progress=on_progress,
-                        cancel=cancel,
-                        retry_until_cancelled=auto_execute,
-                    )
+                    while True:
+                        context = skill_context
+                        if manager is not None:
+                            manager.charge_parent_round()
+                            context += ("\n委派允许: " + str(manager.allowed) +
+                                        "；仅允许只读操作: " + str(cancel.read_only) +
+                                        "；剩余模型轮次: " + str(manager.rounds_left) +
+                                        "；父子共用单任务轮次上限: " + str(manager.task_rounds) +
+                                        "；剩余工具调用预算: " + str(manager.tools_left) +
+                                        "；共享时间预算（秒）: " + str(manager.timeout) +
+                                        "；省略子预算时继承父配置，派发时分配剩余额度" +
+                                        "；有效工具: " + ", ".join(sorted(t.name for t in self._tools.all())))
+                        plan = self._planner.create_plan(
+                            goal, context=context, on_progress=on_progress,
+                            cancel=cancel, retry_until_cancelled=auto_execute,
+                        )
+                        with cancel.steering_guard() as current:
+                            cancel.raise_if_cancelled()
+                            if current == plan_revision and not cancel.has_steering:
+                                break
+                            updates = apply_steering(cancel, self.messages)
+                            if not updates:
+                                raise Cancelled("指令已更新，需重新规划", reason="instructions_changed")
+                            plan_revision = current
+                        for key, value in self._planner.last_usage.items():
+                            self.last_run_usage[key] = self.last_run_usage.get(key, 0) + value
+                        if manager and manager.collaboration:
+                            manager.collaboration.remember(updates)
+                        skill_context += "\n用户最新补充（优先于原目标）：\n" + "\n".join(updates)
         except Cancelled as exc:
             if cancel is not None:
                 cancel.cancel(exc.reason or "operation_cancelled")
@@ -319,8 +350,7 @@ class Orchestrator:
         if self._planner.last_actual_model:
             self.last_actual_model = self._planner.last_actual_model
         for planned in (plan.execution_plan.tasks if plan.execution_plan else []):
-            planned.task.execution = {"executor": planned.executor,
-                                      "policy": asdict(plan.execution_plan.policy)}
+            planned.task.execution.update(executor=planned.executor, policy=asdict(plan.execution_plan.policy))
             if planned.subagent is not None:
                 planned.task.execution["subagent"] = asdict(planned.subagent)
         # 新计划生成后再替换旧任务，避免规划请求被拒时丢失已有证据。
@@ -361,6 +391,7 @@ class Orchestrator:
         last_text = ""
         manager = delegated_manager(self._tools)
         planned_running: dict[str, str] = {}
+        edits = manager.group.plan if manager and manager.group else None
         requeued_deliveries: set[str] = set()
 
         def queue_delivery(task_id, sid, *, adopt_current):
@@ -376,12 +407,21 @@ class Orchestrator:
                         and existing.execution.get("delivery_for") == task_id
                         and delivery_id not in requeued_deliveries):
                     requeued_deliveries.add(delivery_id)
-                    existing.content = content
-                    self.store.update_status(delivery_id, "pending", error="", note="retry delivery on resume")
+                    def retry_delivery(store):
+                        store.get(delivery_id).content = content
+                        store.update_status(delivery_id, "pending", error="", note="retry delivery on resume")
+                    if edits:
+                        edits.revise(retry_delivery, "恢复交付复核", [delivery_id])
+                    else:
+                        retry_delivery(self.store)
                 return
             requeued_deliveries.add(delivery_id)
-            self.store.add(Task(id=delivery_id, content=content,
-                                execution={"executor": "main_agent", "delivery_for": task_id}))
+            delivery = Task(id=delivery_id, content=content,
+                            execution={"executor": "main_agent", "delivery_for": task_id})
+            if edits:
+                edits.revise(lambda store: store.add(delivery), "新增交付复核", [delivery_id])
+            else:
+                self.store.add(delivery)
 
         from app.agent.execution_plan import ExecutionPolicy
         policy = plan.execution_plan.policy if plan.execution_plan else ExecutionPolicy()
@@ -393,6 +433,11 @@ class Orchestrator:
         if rounds_left is not None and manager is not None and manager.allowed:
             rounds_left = min(rounds_left, max(0, manager.rounds_left))
         plan_parallel = policy.max_parallel
+        if manager and manager.tree:
+            manager.tree.nested = bool(policy.allow_nested_subagents and manager.tree.settings.nested_agents)
+            manager.max_parallel = min(manager.max_parallel, plan_parallel)
+        if manager and manager.group and manager.group.peers:
+            manager.group.peers.max_parallel = min(manager.max_parallel, plan_parallel)
         if resume and manager is not None:
             # Reconcile persisted child usage before dispatching a recovered task.
             # A killed worker with no final counters is charged its full reservation.
@@ -463,8 +508,14 @@ class Orchestrator:
                                     and task.execution["consumed"]["tool_calls"] < spec.get("max_tool_calls", 30)
                                     and task.execution["consumed"]["elapsed_seconds"] < spec.get("timeout_seconds", 300))
                         if retrying:
-                            task.execution["retries"] = task.execution.get("retries", 0) + 1
-                            self.store.update_status(task.id, "pending", note="bounded read-only retry")
+                            def retry(store):
+                                meta = store.get(task.id).execution
+                                meta["retries"] = meta.get("retries", 0) + 1
+                                store.update_status(task.id, "pending", note="bounded read-only retry")
+                            if edits:
+                                edits.revise(retry, "重试只读任务", [task.id])
+                            else:
+                                retry(self.store)
                         if not child.spec.read_only and (result.status == "succeeded" or child.can_adopt_current()):
                             # Integration is a parent task, not a child success claim. Dependents
                             # stay blocked until the reviewed artifact is actually applied.
@@ -478,6 +529,8 @@ class Orchestrator:
                             raise Cancelled("子任务失败，按 fail_fast 停止派发")
                         del planned_running[task_id]
                     manager.deliver(self.messages)
+                    if edits and not planned_running:
+                        edits.review_pending()
                     used_decision = manager.process_question(rounds_left)
                     if rounds_left is not None:
                         rounds_left -= used_decision
@@ -490,13 +543,16 @@ class Orchestrator:
                         task = self.store.get(candidate.id)
                         try:
                             from app.tools.registry import ToolExecutionError
-                            if not self._allow_subagents:
+                            if not self._allow_subagents or not manager.allowed:
                                 raise ToolExecutionError("delegation disabled for this run")
                             spec = SubagentSpec(**task.execution["subagent"])
                             from app.agent.execution_plan import ExecutionPlan, PlannedTask, validate_execution_plan
+                            nested = bool(manager.tree and manager.tree.nested)
                             errors = validate_execution_plan(ExecutionPlan(
-                                1, goal, tasks=[PlannedTask(replace(task, dependencies=[]), "subagent", spec)]),
-                                allowed_tools={tool.name for tool in self._tools.all()}, max_steps=self._max_steps)
+                                1, goal, ExecutionPolicy(allow_nested_subagents=nested),
+                                tasks=[PlannedTask(replace(task, dependencies=[]), "subagent", spec)]),
+                                allowed_tools={tool.name for tool in self._tools.all()}, max_steps=self._max_steps,
+                                allow_nested=nested)
                             if errors:
                                 raise ToolExecutionError("；".join(errors))
                             deps = [{"task_id": dep_id, "evidence": self.store.get(dep_id).evidence}
@@ -513,6 +569,8 @@ class Orchestrator:
                                 self.store.update_status(task.id, "in_progress")
                             spawned = manager.spawn(
                                 spec.instruction, role=spec.role, read_only=spec.read_only,
+                                _plan_revision=plan_revision,
+                                _coordinator=nested and task.execution.get("can_delegate") is True,
                                 workspace_mode=spec.workspace_mode,
                                 max_steps=min(spec.max_steps - used.get("model_rounds", 0),
                                               manager.child_budget()[0]),
@@ -531,6 +589,10 @@ class Orchestrator:
                             continue
                         if previous_sid in manager.children:
                             manager.children[previous_sid].superseded_by = spawned["child_run_id"]
+                            if edits:
+                                edits.supersede(previous_sid)
+                            if manager.group and manager.group.findings:
+                                manager.group.findings.supersede(previous_sid)
                         planned_running[task.id] = spawned["child_run_id"]
                         self._emit(RunEvent(kind=events.TASK_STARTED, task_id=task.id, task_content=task.content))
                 task = self.store.claim_next(exclude_executors=frozenset({"subagent"}) if manager else frozenset())
@@ -569,12 +631,14 @@ class Orchestrator:
                         json.dumps(dependency_results, ensure_ascii=False)})
                 if executor == "subagent":
                     try:
-                        if not self._allow_subagents:
+                        if not self._allow_subagents or cancel.delegation_revoked:
                             raise ValueError("当前运行不允许创建子 Agent")
                         raw = task.execution.get("subagent")
                         if not isinstance(raw, dict):
                             raise ValueError("恢复任务缺少子 Agent 执行规格；拒绝降级执行")
                         spec = SubagentSpec(**raw)
+                        if cancel.read_only and not spec.read_only:
+                            raise ValueError("本次任务仅允许只读子 Agent")
                         outcome = self._run_subagent_task(
                             spec, task, cancel, auto_execute=auto_execute, max_steps=budget,
                         )
@@ -621,7 +685,7 @@ class Orchestrator:
                                     evidence=json.dumps(stored.execution["result"], ensure_ascii=False))
                 self.last_run_tool_calls += outcome.tool_calls_made
 
-                patch = self._replanner.apply(task, outcome)
+                patch = self._replanner.apply(task, outcome, edits=edits)
                 self._emit_task_update(task.id, patch.new_status, patch.note, added=patch.added)
                 if outcome.text:
                     last_text = outcome.text
@@ -737,7 +801,9 @@ class Orchestrator:
         # 即使工具交集为空，也不能由 factory 默认值重新放大。
         allowed = set(task.execution["effective_tools"])
         from app.agent.subagent_runtime import RestrictedToolRegistry
-        child_source = RestrictedToolRegistry(self._tools, allowed)
+        revision = cancel.steering_revision
+        child_source = RestrictedToolRegistry(self._tools, allowed,
+                                              check_write=lambda: cancel.check_revision(revision))
         dependencies = [
             {"task_id": dep.id, "evidence": dep.evidence[:10000]}
             for dep_id in task.dependencies if (dep := self.store.get(dep_id)) is not None
