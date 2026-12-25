@@ -13,6 +13,7 @@ from pathlib import Path
 
 from app.agent.cancel import CancelToken, Cancelled
 from app.agent.events import RunEvent
+from app.agent.run_wakeup import RunWakeup
 from app.agent.delegation_context import CONTEXT_GUIDANCE, build_handoff
 from app.agent.subagents import SubagentResult, SubagentSpec
 from app.agent.subagent_runtime import SubagentRuntimeFactory, RestrictedToolRegistry, _fresh_approval
@@ -136,7 +137,7 @@ class AgentManager:
                  allowed: bool, system: str = "", context: str = "", max_parallel: int = 2,
                  max_agents: int = 8, model_rounds: int = 32, tool_calls: int = 120,
                  timeout: float = 300, on_event=None, checkpoint=None, history: list[dict] | None = None,
-                 task_rounds: int | None = None, collaboration=None):
+                 task_rounds: int | None = None, collaboration=None, open_collaboration=None):
         self.llm, self.tools, self.approval = llm, tools, approval
         self.workspace = workspace.resolve()
         self.cancel, self.allowed = cancel, allowed
@@ -150,8 +151,14 @@ class AgentManager:
         self.deadline = time.monotonic() + timeout
         self.run_id = uuid.uuid4().hex
         config = collaboration or getattr(llm, "collaboration_config", None)
+        self.wakeup = RunWakeup()
+        self.event_wait = getattr(config, "event_wait", False) is True
         self.collaboration = None
+        self._open_collaboration = open_collaboration
+        self._previous_attempts = {}
         if allowed and config and config.enabled is True:
+            if config.durable_messages and not callable(open_collaboration):
+                raise ValueError("durable_messages 需要可靠的会话存储")
             if callable(getattr(llm, "fork_decision", None)):
                 from app.agent.collaboration import Collaboration
                 self.collaboration = Collaboration(self, config)
@@ -174,8 +181,7 @@ class AgentManager:
         self._emit = on_event or (lambda event: None)
         self._checkpoint = checkpoint or (lambda records: None)
         self._unsubscribe = cancel.add_callback(self.cancel_all)
-        if self.collaboration:
-            self._stop_wake = cancel.on_steering(self.collaboration.box.wake)
+        self._stop_wake = cancel.on_steering(self._wake)
         self.usage = {"input_tokens": 0, "output_tokens": 0}
         self._late_usage_targets = ()
         self.tool_calls = 0
@@ -183,6 +189,28 @@ class AgentManager:
         self.auto_execute_active = False
         self.budget_error: str | None = None
         self._deadline_timer: threading.Timer | None = None
+
+    def _wake(self):
+        if self.collaboration and not self.event_wait:
+            self.collaboration.box.wake()
+        else:
+            self.wakeup.notify()
+
+    def _queue_event(self, event):
+        self._events.put(event)
+        self.wakeup.notify()
+
+    def next_deadline(self, deadline: float | None = None) -> float:
+        # Child and approval timers independently signal cancellation/completion.
+        nearest = self.deadline if deadline is None else min(deadline, self.deadline)
+        if self.collaboration:
+            box = self.collaboration.box
+            with box.condition:
+                for question in box.pending.values():
+                    nearest = min(nearest, question.deadline)
+                for sid in box.progress:
+                    nearest = min(nearest, box.next_report.get(sid, 0))
+        return nearest
 
     def enable_long_run(self, rounds: int, tools: int, timeout: float) -> None:
         """Expand limits, not remaining consumption; keep the original start time."""
@@ -200,6 +228,7 @@ class AgentManager:
             self.long_run = True
             self.auto_execute_active = True
             self._schedule_deadline()
+        self.wakeup.notify()
 
     def _schedule_deadline(self):
         if self._deadline_timer is not None:
@@ -236,6 +265,10 @@ class AgentManager:
         return (min(self.task_rounds, max(0, self.rounds_left - 1) // slots),
                 max(0, self.tools_left - 1) // slots)
 
+    def start_collaboration(self):
+        if self.collaboration and self.collaboration.box.config.durable_messages and not self.collaboration.journal:
+            self.collaboration.journal = self._open_collaboration(self, self._checkpoint)
+
     def spawn(self, instruction: str, *, role: str = "research", max_steps: int | None = None,
               max_tool_calls: int | None = None, context: str = "", file_scope: list[str] | None = None,
               allowed_tools: list[str] | None = None, read_only: bool | None = None,
@@ -244,6 +277,7 @@ class AgentManager:
               required_tools: list[str] | None = None, before_start=None, task_id=None,
               _resume_from: ChildRun | None = None, context_mode: str | None = None) -> dict:
         self.cancel.raise_if_cancelled()
+        self.start_collaboration()
         self.pump()
         with self._lock:
             if workspace_mode not in {"shared", "worktree"}:
@@ -371,13 +405,15 @@ class AgentManager:
             if scopes:
                 handoff += "\n子任务只编辑指定路径。命令验证交由父级执行；请在结果中列出建议的检查和已取得的证据。"
             child_tools = RestrictedToolRegistry(self.tools, selected)
+            child.token.add_callback(self.wakeup.notify)
+            child.token.on_steering(self.wakeup.notify)
             factory = SubagentRuntimeFactory(
                 llm=child_llm, tools=child_tools,
                 channel=self.collaboration.channel(sid, child, task_id, context) if self.collaboration else None,
                 approval=ChildApprovalPolicy(_fresh_approval(self.approval), self._approvals, child.token,
                                              workspace=child.worktree.path if child.worktree else self.workspace,
                                              child_run_id=sid, waiting=child.waiting_approval,
-                                             wake=self.collaboration.box.wake if self.collaboration else None),
+                                             wake=self._wake),
                 parent_system=(_resume_from.retained_system if _resume_from else
                                prefix_system if prefix_messages is not None else self.system),
                 parent_context=handoff,
@@ -385,7 +421,7 @@ class AgentManager:
                 preserve_system=_resume_from is not None or prefix_messages is not None,
                 child_token=child.token, lightweight=True, retry_until_cancelled=self.long_run,
                 max_steps=max_steps, max_tool_calls=max_tool_calls,
-                on_event=self._events.put,
+                on_event=self._queue_event,
             )
             def invoke():
                 try:
@@ -446,8 +482,7 @@ class AgentManager:
                 if not retained:
                     self._close_child_llm(child_llm)
                 child.done.set()
-                if self.collaboration:
-                    self.collaboration.box.wake()
+                self._wake()
 
             # Daemon bounds shutdown latency; unfinished writers remain cancelling
             # and the owning session retains their scope lock until actual exit.
@@ -462,7 +497,12 @@ class AgentManager:
             try:
                 if before_start is not None:
                     before_start(sid)
-                self._save()
+                previous = _resume_from.spec.subagent_id if _resume_from else self._previous_attempts.get(task_id)
+                if previous and self.collaboration and self.collaboration.journal:
+                    self.collaboration.journal.append(sid, sid, "attempt.resumed", {"previous_attempt_id": previous})
+                    self._previous_attempts.pop(task_id, None)
+                else:
+                    self._save()
                 worker.start()
             except Exception:
                 del self.children[sid]
@@ -493,6 +533,8 @@ class AgentManager:
     @staticmethod
     def checkpoint_seconds_left(budget: dict) -> float:
         seconds = budget.get("seconds_left", float("inf"))
+        if budget.get("saved_at", 0) > time.time() + 1:
+            return 0  # Clock moved backwards; require a fresh time budget.
         if "deadline_at" in budget:
             seconds = min(seconds, max(0, budget["deadline_at"] - time.time()))
         return seconds
@@ -598,6 +640,11 @@ class AgentManager:
             child.done.set()
             self.children[sid] = child
             self._restored.add(sid)
+            if self.collaboration and record.get("collaboration_task_id"):
+                task_id = record["collaboration_task_id"]
+                self.collaboration.tasks[sid] = task_id, None
+                if status == "interrupted":
+                    self._previous_attempts[task_id] = sid
             receipt = record.get("delivery_receipt")
             expected = {"parent_run_id": child.parent_run_id, "result_id": sid, "revision": child.revision}
             if messages and receipt == expected:
@@ -608,16 +655,25 @@ class AgentManager:
                 self._delivery_receipts[sid] = expected
                 self._delivered.add(sid)
             self._consumed.add(sid)  # Old usage is already settled in the old run.
+        self.start_collaboration()
         self._save()
 
     def _wait_for_reservations(self, counter: str):
         while (self.long_run and getattr(self, counter) <= 0
                and any(not child.done.is_set() for child in self.children.values())):
+            observed = self.wakeup.generation()
             self.cancel.raise_if_cancelled()
+            if self._closed or time.monotonic() >= self.deadline:
+                break
             self.pump()
             if self.collaboration:
                 self.collaboration.process(0)
-            self.cancel.wait(0.02)
+            if self.event_wait:
+                if (getattr(self, counter) <= 0 and any(not c.done.is_set() for c in self.children.values())
+                        and not (self.collaboration and self.collaboration.box.wait())):
+                    self.wakeup.wait_until_changed(observed, self.next_deadline())
+            else:
+                self.cancel.wait(0.02)
         if self.long_run:
             self.pump()  # A worker may finish during the last wait; settle before charging.
 
@@ -701,6 +757,33 @@ class AgentManager:
                 "instruction": child.spec.instruction, "role": child.spec.role,
             })
 
+    def _wait_for_events(self, children, deadline: float | None) -> bool:
+        """Pump owner work until ready. Return whether any child needs a decision."""
+        while True:
+            observed = self.wakeup.generation()
+            self.cancel.raise_if_cancelled()
+            if self._closed or self.cancel.has_steering:
+                return False
+            if time.monotonic() >= self.deadline:
+                self._expire_budget(self._deadline_error())
+                self.cancel.raise_if_cancelled()
+            self.pump(event_limit=64)
+            self.cancel.raise_if_cancelled()
+            if self.cancel.has_steering:
+                return False
+            if self.collaboration and self.collaboration.box.wait():
+                return True
+            if any(c.done.is_set() for c in children) or (deadline is not None and time.monotonic() >= deadline):
+                return False
+            self.wakeup.wait_until_changed(observed, deadline=self.next_deadline(deadline))
+
+    def wait_for_dispatch(self, ids: list[str]):
+        """Internal scheduler wait, not subject to the wait_agent tool's 30s cap."""
+        if self.event_wait:
+            self._wait_for_events([self._get(sid) for sid in ids], None)
+        else:
+            self.wait(ids, timeout=0.1, consume=False)
+
     def wait(self, ids: list[str], timeout: float = 10, *, consume: bool = True,
              output_offset: int = 0, output_limit: int | None = None) -> dict:
         if (not ids or not 0 <= timeout <= 30 or output_offset < 0
@@ -709,21 +792,25 @@ class AgentManager:
         ids = list(dict.fromkeys(ids))
         children = [self._get(sid) for sid in ids]
         deadline = time.monotonic() + timeout
-        while not any(child.done.is_set() for child in children):
-            self.cancel.raise_if_cancelled()
-            if time.monotonic() >= self.deadline:
-                self.cancel_all()
-                break
-            if self.cancel.has_steering or time.monotonic() >= deadline:
-                break
-            self.pump()
-            delay = min(0.02, max(0, deadline - time.monotonic()))
-            if self.collaboration:
-                if self.collaboration.box.wait(delay):
+        if self.event_wait:
+            question = self._wait_for_events(children, deadline)
+        else:
+            while not any(child.done.is_set() for child in children):
+                self.cancel.raise_if_cancelled()
+                if time.monotonic() >= self.deadline:
+                    self.cancel_all()
                     break
-            else:
-                self.cancel.wait(delay)
-        self.pump()
+                if self.cancel.has_steering or time.monotonic() >= deadline:
+                    break
+                self.pump()
+                delay = min(0.02, max(0, deadline - time.monotonic()))
+                if self.collaboration:
+                    if self.collaboration.box.wait(delay):
+                        break
+                else:
+                    self.cancel.wait(delay)
+            self.pump()
+            question = self.collaboration and self.collaboration.box.wait()
         if consume:
             delivered = {sid for sid in ids if self._get(sid).done.is_set()}
             self._pending_wait_delivery.update({sid: self._receipt(sid) for sid in delivered})
@@ -739,8 +826,8 @@ class AgentManager:
         result = {"agents": agents,
                   "wait_timed_out": not any(child.done.is_set() for child in children),
                   "steering_pending": self.cancel.has_steering}
-        if self.collaboration:
-            if self.collaboration.box.wait():
+        if self.collaboration or self.event_wait:
+            if question:
                 result["wake_reason"] = "subagent_question"
             result["wait_timed_out"] &= time.monotonic() >= deadline and "wake_reason" not in result
         return self._bounded_wait_result(result)
@@ -874,6 +961,7 @@ class AgentManager:
             if not child.done.is_set():
                 child.token.cancel()
             continuation = child.continuation_id
+        self.wakeup.notify()
         self._close_child_llm(llm)
         if continuation:
             self.close(continuation)
@@ -937,14 +1025,15 @@ class AgentManager:
         return result
 
     def cancel_all(self):
-        if self.collaboration:
-            self.collaboration.box.wake()
+        self._wake()
         with self._lock:
             for child in self.children.values():
                 child.token.cancel()
 
     def records(self) -> list[dict]:
         return [{**self.snapshot(sid), "context": self.context[:20000],
+            **({"durable_messages": True, "collaboration_task_id": self.collaboration.tasks.get(sid, (None,))[0]}
+               if self.collaboration and self.collaboration.box.config.durable_messages else {}),
             "parent_workspace": str(self.workspace),
             "delegation_allowed": self.allowed,
             "delivered_revision": child.revision if sid in self._delivered else None,
@@ -953,6 +1042,7 @@ class AgentManager:
                        **({"decisions": self.collaboration.box.stats["decisions"]} if self.collaboration else {}),
                        "model_limit": self.model_limit, "tool_limit": self.tool_limit,
                        "timeout_seconds": self.timeout,
+                       "saved_at": time.time(),
                        "seconds_left": max(0, self.deadline - time.monotonic()),
                        "deadline_at": time.time() + self.deadline - time.monotonic()},
             "spec": asdict(child.spec), "started_at": child.started,
@@ -1009,6 +1099,12 @@ class AgentManager:
             self._save()
 
     def _save(self):
+        if self.collaboration and self.collaboration.box.config.durable_messages:
+            journal = self.collaboration.journal
+            if journal is None or not journal.current(journal.epoch):
+                return
+            journal.commit()
+            return
         self._checkpoint(self.records())
 
     def record_usage(self, usage):
@@ -1026,18 +1122,23 @@ class AgentManager:
                     target[key] = target.get(key, 0) + value
             self._late_usage_targets = targets
 
-    def pump(self):
+    def pump(self, *, event_limit: int | None = None):
         """Only called by owner; observers and SQLite never run on child threads."""
         service_child_approvals(self._approvals)
         if self.collaboration:
             self.collaboration.pump({sid for sid, c in self.children.items() if c.done.is_set()})
-        while True:
+        forwarded = 0
+        while event_limit is None or forwarded < event_limit:
             try:
                 event = self._events.get_nowait()
             except queue.Empty:
                 break
             event.payload.setdefault("parent_run_id", self.run_id)
             self._emit(event)
+            forwarded += 1
+        if event_limit is not None and not self._events.empty():
+            # Recheck approvals, cancellation and questions before the next batch.
+            self.wakeup.notify()
         for sid, child in list(self.children.items()):
             if not child.done.is_set() or sid in self._consumed:
                 continue
@@ -1047,6 +1148,7 @@ class AgentManager:
             self._consumed.add(sid)
             self.rounds_left += max(0, child.spec.max_steps - result.model_rounds)
             self.tools_left += max(0, child.spec.max_tool_calls - result.tool_calls)
+            self.wakeup.notify()
             self._save()
             self.record_usage(result.usage)
             self.tool_calls += result.tool_calls
@@ -1157,10 +1259,18 @@ class AgentManager:
             with self._lock:
                 llm = self._clear_checkpoint(child)
             self._close_child_llm(llm)
-        self.pump()
-        self._save()
-        self._unsubscribe()
-        if self.collaboration:
+        journal = self.collaboration and self.collaboration.journal
+        try:
+            if not journal or not journal.failed:
+                self.pump()
+                self._save()
+        finally:
+            if self.collaboration:
+                self.collaboration.settle_decisions(retire=True)
+            if journal:
+                journal.close()
+                self.collaboration.journal = None
+            self._unsubscribe()
             self._stop_wake()
 
     def tool_descriptors(self) -> list[Tool]:

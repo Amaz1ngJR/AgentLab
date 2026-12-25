@@ -414,6 +414,9 @@ class AgentSession:
         self.child_records: list[dict] = []
         self._retiring_managers: list = []
         self.child_checkpoint = lambda records: None
+        self.open_collaboration = None
+        self.collaboration_history = []
+        self.collaboration_unsafe = False
         self._delegation_allowed = False
         self._commit_message_only = False
         # 任务级上下文作用域：与 ExecutionMode 正交，决定本轮发送哪些历史。
@@ -1107,6 +1110,15 @@ class AgentSession:
         unfinished_tasks = self.task_store.has_open() or bool(self.task_store.summary().get("failed"))
         continuation = bool(_CONTINUATION.fullmatch(target))
         followup = resume or continuation or target.startswith(("继续", "请继续", "接着"))
+        config = getattr(self.llm, "collaboration_config", None)
+        durable = config and config.enabled and config.durable_messages
+        unsafe_resume = self.collaboration_unsafe or (not durable and any(
+                r.get("durable_messages") and r.get("execution_status") == "interrupted"
+                for r in self.child_records))
+        if followup and unsafe_resume:
+            self.last_run_status = "blocked"
+            self.last_run_error = "协作记录不可安全续接。请核对历史、工作区和持久化配置。"
+            return self.last_run_error
         if followup and self.lost_processes and not explicit_process:
             self.last_run_status = "blocked"
             self.last_run_error = ("原进程无法重新连接：" + "、".join(sorted(self.lost_processes))
@@ -1323,6 +1335,10 @@ class AgentSession:
             workflow=getattr(self, "_delegation_workflow", ""),
         )
         restore_delivery = resume or (pending_delivery and not read_only_followup)
+        if restore_delivery and unsafe_resume:
+            self.last_run_status = "blocked"
+            self.last_run_error = "原协作运行不可安全恢复，请先核对持久化记录与未验证改动。"
+            return self.last_run_error
         if restore_delivery and latest_records and latest_records[-1].get("delegation_allowed"):
             # Resume continues an already authorized run, not a fresh implicit delegation.
             # delegation_allowed still gives off and a new user veto precedence.
@@ -1365,11 +1381,12 @@ class AgentSession:
                                           "_agentlab_memory_context": True})
         source = self.tools
 
-        def checkpoint(records):
+        def checkpoint(records, **options):
+            seq = self.child_checkpoint(records, **options)
             merged = {record["child_run_id"]: record for record in self.child_records}
             merged.update({record["child_run_id"]: record for record in records})
             self.child_records = list(merged.values())
-            self.child_checkpoint(records)
+            return seq
 
         manager = AgentManager(
             llm=self.llm, tools=source, approval=self.approval, workspace=workspace_root(),
@@ -1379,16 +1396,12 @@ class AgentSession:
             task_rounds=None if self._auto_execute_enabled else self.max_task_steps,
             tool_calls=self.auto_max_tool_calls if self._auto_execute_enabled else self.max_tool_calls,
             timeout=self.auto_timeout_seconds if self._auto_execute_enabled else self.timeout_seconds,
-            on_event=self._emit_run_event, checkpoint=checkpoint,
+            on_event=self._emit_run_event, checkpoint=checkpoint, open_collaboration=self.open_collaboration,
             history=self.messages,
         )
         if manager.collaboration and not self._commit_message_only:
             manager.collaboration.previous_goal = previous_goal
             manager.collaboration.remember(previous_constraints)
-        if restore_delivery and self._delegation_allowed:
-            manager.restore_results(latest_records, messages=self.messages, restore_budget=resume)
-        if self._auto_execute_enabled:
-            manager.enable_long_run(self.auto_max_steps, self.auto_max_tool_calls, self.auto_timeout_seconds)
         self.tools = DelegationRegistry(source, manager, continuation_only=not newly_allowed,
                                         terminal_execution=terminal_execution)
         if isinstance(self.llm, ModelRouter) and self.llm.capability("parallel_tools").supported is False:
@@ -1400,6 +1413,10 @@ class AgentSession:
             return text
         answer = ""
         try:
+            if restore_delivery and self._delegation_allowed:
+                manager.restore_results(latest_records, messages=self.messages, restore_budget=resume)
+            if self._auto_execute_enabled:
+                manager.enable_long_run(self.auto_max_steps, self.auto_max_tool_calls, self.auto_timeout_seconds)
             if (isinstance(self.llm, ModelRouter) and self.llm.capability("tools").supported is False
                     and (terminal_execution.acceptance.change or terminal_execution.acceptance.tests)):
                 self.last_run_status = "blocked"
@@ -1456,6 +1473,13 @@ class AgentSession:
                 return report_budget()
             raise
         except Exception as exc:
+            from app.agent.collaboration_recovery import JournalError
+            if isinstance(exc, JournalError):
+                self.last_run_status = "blocked"
+                answer = self.last_run_error = str(exc)
+                self._emit_run_event(RunEvent(kind=events.RUN_FAILED, text=answer,
+                                              reason="collaboration_storage_failure"))
+                return answer
             if not is_policy_refusal(exc) or cancel.cancelled:
                 raise
             self.last_run_failure = RuntimeFailure.from_exception(exc)

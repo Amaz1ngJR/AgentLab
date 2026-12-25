@@ -748,6 +748,8 @@ class Executor:
                 if pending or tool_results:
                     combined = tool_results + pending
                     messages.extend(self._llm.format_tool_results(combined))
+                    if channel := getattr(self._tools, "channel", None):
+                        channel.acknowledge(combined)
                     manager = delegated_manager(self._tools)
                     if manager is not None:
                         # 合成占位结果与已绑定输出不相等,不会被误确认。
@@ -802,6 +804,8 @@ class Executor:
 
             if tool_results:
                 messages.extend(self._llm.format_tool_results(tool_results))
+                if channel := getattr(self._tools, "channel", None):
+                    channel.acknowledge(tool_results)
                 manager = delegated_manager(self._tools)
                 if manager is not None:
                     manager.acknowledge_tool_results(tool_results)

@@ -72,10 +72,14 @@ def runtime_event_to_item(
         return None
     item_kind, status = mapping
     payload = _event_payload(event)
+    data = getattr(event, "payload", {})
+    business_id = data.get("event_id") if item_kind == "subagent.question" else None
+    if business_id and data.get("status") == "answer":
+        status = "waiting"
     if getattr(event, "payload", {}).get("child_event") and kind in {"run_completed", "run_failed"}:
         item_kind = "subagent.result"
     return TurnItem.create(
-        item_id=f"item-{uuid.uuid4().hex}",
+        item_id=f"item-{business_id or uuid.uuid4().hex}",
         thread_id=thread_id,
         turn_id=turn_id,
         sequence=sequence,

@@ -1139,7 +1139,8 @@ def _print_run_event(ev: RunEvent, panel_state: dict | None = None) -> None:
         elif kind == run_events.SUBAGENT_QUESTION:
             activity = f"等待主 Agent 答复 · {p['question_id']}"
         else:
-            status = {"answer": "已答复", "blocked": "阻塞", "cancelled": "取消",
+            status = {"answer": "已答复，待确认" if p.get("seq") else "已答复",
+                      "consumed": "子任务已收到答复", "blocked": "阻塞", "cancelled": "取消",
                       "expired": "超时", "budget_exhausted": "预算不足"}[p["status"]]
             activity = f"{status} · {p['elapsed_seconds']:.1f}s"
         if _LIVE_INPUT is not None:
@@ -2100,7 +2101,16 @@ def _open_history_details(session: AgentSession) -> list[str]:
         summary.get(status) for status in ("pending", "failed", "blocked", "in_progress")
     )
     hint = "有未完成任务；输入 /resume 才会继续。" if can_resume else "没有可继续的任务。"
-    return [part for part in (detail, hint, warning) if part]
+    details = [part for part in (detail, hint, warning) if part]
+    from app.agent.collaboration import display
+    for item in getattr(session, "collaboration_history", []):
+        label = f"{item['root_run_id'][:8]} / {item.get('attempt_id', '')[-12:]} #{item['seq']}"
+        text = f"协作恢复 [{label}] {item['label']}"
+        for key, title in (("question", "问题摘要"), ("answer", "答复摘要"), ("workspace", "工作区"), ("review", "复核范围")):
+            if item.get(key):
+                text += f" · {title}: {display(str(item[key]))}"
+        details.append(text)
+    return details
 
 
 def _build_session(

@@ -17,6 +17,7 @@ from pathlib import Path
 from typing import Any, Optional
 
 from app.storage.loop_store import init_loop_tables
+from app.storage.collaboration_store import CollaborationStore
 from app.protocol.envelopes import EventEnvelope
 from app.protocol.items import TurnItem
 from app.protocol.models import TurnRecord
@@ -268,7 +269,7 @@ def _safe_message_for_storage(message: dict[str, Any]) -> dict[str, Any]:
     return safe
 
 
-class Storage:
+class Storage(CollaborationStore):
     """SQLite 存储接口。每次操作自动提交。"""
 
     def __init__(self, db_path: Optional[Path] = None):
@@ -309,6 +310,7 @@ class Storage:
         # verification_results/worktrees/subagent_runs)。与上面的核心表共用同一连接,
         # 放在单独模块里建,避免主 _SCHEMA 越来越长。无 loop 功能时这些表只是空着。
         init_loop_tables(self._con)
+        self._init_collaboration()
 
     @property
     def conn(self) -> sqlite3.Connection:
@@ -406,6 +408,9 @@ class Storage:
         """
         with self._tx() as con:
             con.execute("DELETE FROM runtime_events WHERE thread_id=?", (session_id,))
+            con.execute("DELETE FROM collaboration_events WHERE session_id=?", (session_id,))
+            con.execute("DELETE FROM collaboration_runs WHERE session_id=?", (session_id,))
+            con.execute("DELETE FROM child_runs WHERE session_id=?", (session_id,))
             con.execute("DELETE FROM runtime_items WHERE thread_id=?", (session_id,))
             con.execute("DELETE FROM runtime_turns WHERE thread_id=?", (session_id,))
             con.execute("DELETE FROM messages WHERE session_id=?", (session_id,))
@@ -864,12 +869,19 @@ class Storage:
 
     def save_delegation_checkpoint(self, session_id: str, *, messages: list[dict],
                                    tasks: list[dict], records: list[dict],
-                                   model_route: tuple[str, str] | None = None) -> None:
+                                   model_route: tuple[str, str] | None = None,
+                                   collaboration_event: dict | None = None) -> int | None:
         """Commit parent evidence, DAG/child associations and reservations together."""
-        with self._tx():
+        with self._tx() as con:
+            seq = None
+            if collaboration_event is not None:
+                seq, inserted = self._append_event(con, session_id, collaboration_event)
+                if not inserted:
+                    return seq
             self.save_messages(session_id, messages, model_route=model_route)
             self.save_tasks(session_id, tasks)
             self.save_child_runs(session_id, records)
+            return seq
 
     def save_child_runs(self, session_id: str, records: list[dict]) -> None:
         with self._runtime_lock, self._tx() as con:
@@ -885,7 +897,7 @@ class Storage:
                 "SELECT record FROM child_runs WHERE session_id=?", (session_id,),
             )]
         for record in records:
-            if record["status"] in {"running", "cancelling", "queued", "waiting_approval"}:
+            if record["status"] in {"running", "cancelling", "queued", "waiting_approval", "waiting_parent"}:
                 record["status"] = "interrupted"
                 record["execution_status"] = "interrupted"
                 record["error"] = "process restarted; explicit recovery required"
@@ -1050,6 +1062,11 @@ class Storage:
         with self._runtime_lock:
             with self._tx() as con:
                 self._insert_runtime_item(con, item)
+
+    def has_runtime_item(self, thread_id: str, item_id: str) -> bool:
+        with self._runtime_lock:
+            return self._con.execute("SELECT 1 FROM runtime_items WHERE thread_id=? AND item_id=?",
+                                     (thread_id, item_id)).fetchone() is not None
 
     def append_runtime_item_with_event(
         self, item: TurnItem, event: EventEnvelope,

@@ -32,13 +32,15 @@ class CollaborationConfig:
     max_decisions_per_run: int = 8
     question_timeout_seconds: float = 60
     progress_interval_seconds: float = 10
+    event_wait: bool = False
+    durable_messages: bool = False
 
     def __post_init__(self):
         import math
-        if type(self.enabled) is not bool:
-            raise ValueError("collaboration.enabled 必须是布尔值")
         for name, value in vars(self).items():
-            if name == "enabled":
+            if name in {"enabled", "event_wait", "durable_messages"}:
+                if type(value) is not bool:
+                    raise ValueError(f"collaboration.{name} 必须是布尔值")
                 continue
             types = (int, float) if name.endswith("_seconds") else (int,)
             if type(value) not in types or not math.isfinite(value) or value <= 0:

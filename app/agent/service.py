@@ -316,7 +316,14 @@ class RuntimeService:
                 },
             )
 
-        item = self._publish_item(thread_id, build_item)
+        # Deduplicate before allocating the stream sequence, including after restart.
+        with self._thread_lock(thread_id):
+            payload = getattr(event, "payload", None) or {}
+            if getattr(event, "kind", "") in {"subagent_question", "subagent_question_resolved"} and payload.get("event_id"):
+                seen = getattr(self._protocol_storage(), "has_runtime_item", None)
+                if seen and seen(thread_id, f"item-{payload['event_id']}"):
+                    return None
+            item = self._publish_item(thread_id, build_item)
         # 旧 callback 仍收到原事件，避免 CLI/第三方迁移期间行为变化。
         legacy = RuntimeEvent(source, thread_id, turn_id, event)
         with self._lock:

@@ -26,7 +26,7 @@ from typing import Any, Callable, ContextManager, Optional
 from app.agent import events
 from app.agent.context import ContextBudgetExceeded
 from app.agent.approval import ApprovalPolicy, AutoApprove
-from app.agent.cancel import Cancelled, CancelToken
+from app.agent.cancel import Cancelled, CancelToken, apply_steering
 from app.agent.events import RunEvent
 from app.agent.executor import Executor, TaskOutcome
 from app.agent.planner import Planner
@@ -430,6 +430,10 @@ class Orchestrator:
                                     (child.spec.read_only or child.result.delivery_status == "integrated")))):
                             self.store.update_status(restored_task.id, COMPLETED, error="",
                                 evidence=json.dumps(manager.snapshot(sid), ensure_ascii=False))
+                    if manager.event_wait:
+                        updates = apply_steering(manager.cancel, self.messages)
+                        if updates and manager.collaboration:
+                            manager.collaboration.remember(updates)
                     manager.pump()
                     for task_id, sid in list(planned_running.items()):
                         child = manager.children[sid]
@@ -532,7 +536,7 @@ class Orchestrator:
                 task = self.store.claim_next(exclude_executors=frozenset({"subagent"}) if manager else frozenset())
                 if task is None:
                     if planned_running:
-                        manager.wait(list(planned_running.values()), timeout=0.1, consume=False)
+                        manager.wait_for_dispatch(list(planned_running.values()))
                         continue
                     break  # 没有可跑的任务:要么收工,要么卡死(循环外判定)
 

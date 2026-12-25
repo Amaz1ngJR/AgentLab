@@ -148,13 +148,17 @@ class SessionRouter:
 
         session.bind_reasoning_recovery = bind_reasoning_recovery
         bind_reasoning_recovery(getattr(session, "llm", None))
-        def checkpoint(records):
+        def checkpoint(records, **options):
             self._persist_compaction_sources(session, session_id)
-            self._storage.save_delegation_checkpoint(
+            return self._storage.save_delegation_checkpoint(
                 session_id, messages=session.messages, tasks=session.task_store.snapshot(),
-                records=records, model_route=_model_route(session),
+                records=records, model_route=_model_route(session), **options,
             )
 
+        if hasattr(self._storage, "collaboration_lock"):
+            from app.agent.collaboration_recovery import CollaborationJournal
+            session.open_collaboration = lambda manager, save: CollaborationJournal(
+                manager, self._storage, session_id, save)
         session.child_checkpoint = checkpoint
         session.snapshot_sink = lambda state: self._storage.save_task_snapshot(session_id, state)
 
@@ -193,6 +197,10 @@ class SessionRouter:
                 if session.messages is not messages and any(m.get("type") == "compaction" for m in messages):
                     session.opaque_history_lost = True
                 session.child_records = self._storage.load_child_runs(session_id)
+                if hasattr(self._storage, "list_collaboration_runs"):
+                    from app.agent.collaboration_recovery import recover_collaboration
+                    session.collaboration_history, session.collaboration_unsafe = recover_collaboration(
+                        self._storage, session_id, session.child_records, workspace_root().resolve())
                 tasks_snapshot = self._storage.load_tasks(session_id)
                 if tasks_snapshot and getattr(session, "task_store", None) is not None:
                     session.task_store.restore(tasks_snapshot)

@@ -3,6 +3,7 @@ from collections import Counter
 from dataclasses import dataclass
 from threading import Condition
 from time import monotonic
+from uuid import NAMESPACE_URL, uuid4, uuid5
 
 from app.agent.cancel import Cancelled
 
@@ -39,14 +40,20 @@ class AgentMailbox:
         self.progress = {}
         self.next_report = {}
         self.stats = Counter()
+        self.notify = lambda: None
+        self.receipts = []
 
-    def submit(self, sid, question, evidence, deadline):
+    def submit(self, sid, question, evidence, deadline, call_id=None):
         with self.condition:
             if sid in self.pending:
                 raise ValueError("already waiting")
             now = self.clock()
             self.stats["questions"] += 1
-            q = Question(self.run_id, sid, f'q_{self.stats["questions"]}', question, evidence,
+            qid = f'q_{self.stats["questions"]}'
+            if self.config.durable_messages:
+                identity = uuid5(NAMESPACE_URL, f"{self.run_id}:{sid}:{call_id}") if call_id else uuid4()
+                qid = "q_" + identity.hex
+            q = Question(self.run_id, sid, qid, question, evidence,
                          now, min(deadline, now + self.config.question_timeout_seconds))
             self.pending[sid] = q
             self.notifications.append((q, None, 0))
@@ -54,7 +61,18 @@ class AgentMailbox:
             if self.counts[sid] > self.config.max_questions_per_child:
                 self.resolve(q, "budget_exhausted", "子级提问次数已用尽")
             self.condition.notify_all()
-            return q
+        self.notify()
+        return q
+
+    def acknowledge(self, q):
+        with self.condition:
+            self.receipts.append(q)
+        self.notify()
+
+    def take_receipts(self):
+        with self.condition:
+            receipts, self.receipts = self.receipts, []
+            return receipts
 
     def claim(self):
         with self.condition:
@@ -103,6 +121,7 @@ class AgentMailbox:
     def wake(self):
         with self.condition:
             self.condition.notify_all()
+        self.notify()
 
     def wait(self, seconds=0):
         with self.condition:
@@ -117,7 +136,9 @@ class AgentMailbox:
             self.stats["coalesced"] += int(merged)
             self.progress[sid] = summary, count + 1
             self.condition.notify_all()
-            return "coalesced" if merged else "accepted"
+        if not count:
+            self.notify()
+        return "coalesced" if merged else "accepted"
 
     def drain(self, finished):
         with self.condition:

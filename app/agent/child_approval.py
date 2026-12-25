@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import queue
 import threading
+from collections.abc import Callable
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 
@@ -22,6 +23,7 @@ class PendingChildApproval:
     waiting: threading.Event = field(default_factory=threading.Event)
     done: threading.Event = field(default_factory=threading.Event)
     result: ApprovalResult | None = None
+    wake: Callable[[], None] | None = None
 
 
 class ChildApprovalPolicy:
@@ -34,14 +36,14 @@ class ChildApprovalPolicy:
 
     def request_tool(self, tool, action, tool_input):
         request = PendingChildApproval(self.policy, tool, action, dict(tool_input), self.cancel,
-                                       self.workspace, self.child_run_id, self.waiting)
+                                       self.workspace, self.child_run_id, self.waiting, wake=self.wake)
         self.waiting.set()
         self.requests.put(request)
         if self.wake:
             self.wake()
         try:
-            while not request.done.wait(0.02):
-                self.cancel.raise_if_cancelled()
+            with self.cancel.callback(request.done.set):
+                request.done.wait()
             self.cancel.raise_if_cancelled()
             return request.result
         finally:
@@ -81,3 +83,5 @@ def service_child_approvals(requests: queue.Queue):
             except Exception as exc:
                 item.result = ApprovalResult(False, feedback=str(exc))
         item.done.set()
+        if item.wake:
+            item.wake()

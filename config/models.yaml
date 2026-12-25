@@ -9,6 +9,8 @@
 # 父子 Agent 协作。修改后重新加载模型配置，下一次运行生效。
 collaboration:
   enabled: true                # 是否启用增强协作
+  event_wait: false             # 是否启用事件驱动唤醒
+  durable_messages: false       # 是否将协作消息保存到本地数据库
   max_questions_per_child: 3    # 每个子 Agent 最多提问次数
   max_decisions_per_run: 8      # 整个父运行最多进行多少次协作决策
   question_timeout_seconds: 60  # 单次提问最长等待多少秒

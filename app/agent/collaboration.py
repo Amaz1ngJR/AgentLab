@@ -33,6 +33,7 @@ class ChildChannel:
         self.audits = audits
         self.box, self.sid, self.deadline, self.token = mailbox, sid, deadline, token
         self.results = {}
+        self.unconfirmed = {}
         self.call_id = None
         self.blocker = ""
 
@@ -57,8 +58,10 @@ class ChildChannel:
         if name == "report_progress":
             result = {"status": self.box.report(self.sid, display(args["summary"]))}
         else:
-            q = self.box.submit(self.sid, args["question"], args.get("evidence", ""), self.deadline)
+            q = self.box.submit(self.sid, args["question"], args.get("evidence", ""), self.deadline, self.call_id)
             reply = self.box.receive(q, self.token)
+            if reply.status == "answer" and self.box.config.durable_messages:
+                self.unconfirmed[self.call_id] = q
             if reply.status != "answer":
                 self.blocker = f"{reply.status} · {display(reply.content)}"
             result = asdict(reply)
@@ -66,11 +69,22 @@ class ChildChannel:
         self.results[self.call_id] = output
         return output
 
+    def acknowledge(self, results):
+        for result in results:
+            key = result.tool_call_id
+            if key in self.unconfirmed and not result.is_error and result.output == self.results[key]:
+                self.box.acknowledge(self.unconfirmed.pop(key))
+
 
 class Collaboration:
     def __init__(self, manager, config):
         self.owner = manager
         self.box = AgentMailbox(manager.run_id, config)
+        self.box.notify = manager.wakeup.notify
+        self.journal = None
+        self._usage_lock = threading.Lock()
+        self._usage = {}
+        self._retired = False
         self.tasks = {}
         self.audits = queue.SimpleQueue()
         self.constraints = []
@@ -126,6 +140,7 @@ class Collaboration:
         }))
 
     def pump(self, finished):
+        self.settle_decisions()
         while True:
             try:
                 event = self.audits.get_nowait()
@@ -133,17 +148,46 @@ class Collaboration:
                 break
             self.owner.tools.deliver_audit(event)
         notices, reports = self.box.drain(finished)
-        for sid, (summary, count) in reports.items():
-            self.emit(events.SUBAGENT_PROGRESS_REPORT, sid, summary=summary, coalesced=count - 1)
         for q, reply, elapsed in notices:
+            if self.journal:
+                if not reply:
+                    self.journal.accept(q)
+                elif reply.status != "answer":
+                    self.journal.block(q, reply.status)
             kind = events.SUBAGENT_QUESTION_RESOLVED if reply else events.SUBAGENT_QUESTION
             self.emit(kind, q.child_run_id, question_id=q.question_id,
-                      status=reply.status if reply else "pending", elapsed_seconds=elapsed)
+                      status=reply.status if reply else "pending", elapsed_seconds=elapsed,
+                      **(self.journal.projection(q) if self.journal else {}))
+        for q in self.box.take_receipts():
+            if not self.journal:
+                continue  # A retired manager cannot write into a later epoch.
+            self.journal.record(q, "reply.consumed")
+            self.emit(events.SUBAGENT_QUESTION_RESOLVED, q.child_run_id, question_id=q.question_id,
+                      status="consumed", elapsed_seconds=time.monotonic() - q.started,
+                      **self.journal.projection(q))
+        for sid, (summary, count) in reports.items():
+            self.emit(events.SUBAGENT_PROGRESS_REPORT, sid, summary=summary, coalesced=count - 1)
+
+    def settle_decisions(self, *, retire=False):
+        with self._usage_lock:
+            self._retired |= retire
+            pending, self._usage = self._usage, {}
+        for usage in pending.values():
+            self._account(usage)
+
+    def _account(self, usage):
+        self.owner.record_usage(usage)
+        with self.box.condition:
+            self.box.stats.update({"decision_" + k: v for k, v in usage.items()})
 
     def process(self, remaining):
         q = self.box.claim()
         if not q:
             return 0
+        if self.journal:
+            # A producer can enqueue after pump() and before claim().
+            self.pump(set())
+            self.journal.accept(q)
         m = self.owner
         child = m.children.get(q.child_run_id)
         if not child or child.closed or child.token.cancelled or m.cancel.cancelled:
@@ -160,25 +204,39 @@ class Collaboration:
             self.box.resolve(q, "budget_exhausted", "保留父级收尾额度")
             return 0
         token = CancelToken()
-        done = threading.Event()
-        m._save()
+        candidates = queue.SimpleQueue()
+        if self.journal:
+            self.journal.record(q, "decision.started", parent_revision=parent_revision,
+                                child_revision=child_revision, reserved_rounds=1)
+        else:
+            m._save()
+
+        epoch = self.journal.epoch if self.journal else None
 
         def resolve_if_ready(status=None, content=""):
             # Always lock parent → child → mailbox. No model calls, observers or
             # manager locks here. The revision check and publication must be atomic.
             with m.cancel.steering_guard() as parent_now, child.token.steering_guard() as child_now:
-                if m.cancel.cancelled or child.token.cancelled:
+                if (self.journal and not self.journal.current(epoch)):
                     status, content = "cancelled", ""
+                elif (m.cancel.cancelled or child.token.cancelled or child.closed or m._closed
+                        or m.children.get(q.child_run_id) is not child or m.run_id != q.run_id):
+                    status, content = "cancelled", ""
+                elif time.monotonic() >= min(q.deadline, m.deadline):
+                    status, content = "expired", "等待超时"
                 elif parent_now != parent_revision or child_now != child_revision:
                     status, content = "blocked", "决策期间收到新指令，旧答复已失效，请按最新要求重新评估"
                 if status is None:
                     return False
-                if self.box.resolve(q, status, content) and status == "answer" and time.monotonic() < q.deadline:
-                    self.decisions.append(display(content))
+                with self.box.condition:
+                    if self.box.resolve(q, status, content) and self.box.replies[q].status == "answer":
+                        self.decisions.append(display(content))
                 return True
 
         def decide():
             client = None
+            usage = {}
+            candidate = ("blocked", "父级决策失败或格式无效")
             try:
                 token.raise_if_cancelled()
                 client = m.llm.fork_decision()
@@ -187,39 +245,61 @@ class Collaboration:
                     raise ValueError("shared decision client")
                 token.raise_if_cancelled()
                 if time.monotonic() >= q.deadline or not self.box.waiting(q.child_run_id):
-                    self.box.resolve(q, "expired", "等待超时")
-                    return
-                if resolve_if_ready():
                     return
                 response = client.create_message(messages, system=SYSTEM, tools=None, cancel=token)
                 usage = {k: v for k, v in (response.usage or {}).items() if isinstance(v, int)}
-                m.record_usage(usage)
-                with self.box.condition:
-                    self.box.stats.update({"decision_" + k: v for k, v in usage.items()})
                 obj = json.loads(response.text)
                 status, content = obj["status"], obj["content"]
                 if (response.tool_calls or set(obj) != {"status", "content"} or status not in ("answer", "blocked")
                         or not isinstance(content, str) or not content.strip() or len(content) > 1500):
                     raise ValueError("invalid decision")
                 token.raise_if_cancelled()
-                resolve_if_ready(status, content)
+                candidate = status, content
             except Exception:
                 if token.cancelled:
-                    self.box.resolve(q, "cancelled", "")
-                else:
-                    self.box.resolve(q, "blocked", "父级决策失败或格式无效")
+                    candidate = "cancelled", ""
             finally:
-                done.set()
+                # Exactly one producer per request. Only SDK returns after shutdown
+                # use the manager's thread-safe late accounting targets directly.
+                with self._usage_lock:
+                    late = self._retired
+                    if not late:
+                        self._usage[q.question_id] = usage
+                if late:
+                    self._account(usage)
+                candidates.put((*candidate, usage))
+                m.wakeup.notify()
                 m._close_child_llm(client)
 
-        with child.token.callback(token.cancel):
-            threading.Thread(target=decide, daemon=True, name="agentlab-decision").start()
-            while not done.wait(min(0.05, max(0, q.deadline - time.monotonic()))):
+        stop = child.token.on_steering(m.wakeup.notify)
+        try:
+            with child.token.callback(m.wakeup.notify):
                 if resolve_if_ready():
-                    token.cancel()
+                    return 1
+                threading.Thread(target=decide, daemon=True, name="agentlab-decision").start()
+                while True:
+                    observed = m.wakeup.generation()
+                    if resolve_if_ready():
+                        token.cancel()
+                        break
+                    m.pump(event_limit=64)
+                    # Approval or checkpoint I/O may have outlived this request.
+                    if resolve_if_ready() or not self.box.waiting(q.child_run_id):
+                        token.cancel()
+                        break
+                    try:
+                        status, content, usage = candidates.get_nowait()
+                    except queue.Empty:
+                        m.wakeup.wait_until_changed(observed, m.next_deadline(q.deadline))
+                        continue
+                    self.settle_decisions()
+                    if self.journal:
+                        self.journal.record(q, "reply.prepared" if status == "answer" else "blocked",
+                                            status=status, answer=display(content), summary=True,
+                                            input_tokens=usage.get("input_tokens", 0),
+                                            output_tokens=usage.get("output_tokens", 0))
+                    resolve_if_ready(status, content)
                     break
-                if token.cancelled or time.monotonic() >= q.deadline:
-                    self.box.resolve(q, "cancelled" if token.cancelled else "expired", "等待超时")
-                    token.cancel()
-                    break
+        finally:
+            stop()
         return 1
