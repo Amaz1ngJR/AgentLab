@@ -15,7 +15,7 @@ from pathlib import Path
 from app.agent.cancel import CancelToken, Cancelled
 from app.agent.events import RunEvent
 from app.agent.run_wakeup import RunWakeup
-from app.agent.delegation_context import CONTEXT_GUIDANCE, build_handoff
+from app.agent.delegation_context import CONTEXT_GUIDANCE, build_handoff, with_shared_contract
 from app.agent.subagents import SubagentResult, SubagentSpec
 from app.agent.subagent_runtime import SubagentRuntimeFactory, RestrictedToolRegistry, _fresh_approval
 from app.agent.child_approval import ChildApprovalPolicy, service_child_approvals
@@ -163,6 +163,7 @@ class AgentManager:
         self.wakeup = RunWakeup()
         self.event_wait = getattr(config, "event_wait", False) is True
         self.collaboration = None
+        self.shared_contract = ""
         self.plan_store = plan_store
         self.group = None
         self.tree = None
@@ -340,7 +341,7 @@ class AgentManager:
     def spawn(self, instruction: str, *, role: str = "research", max_steps: int | None = None,
               max_tool_calls: int | None = None, context: str = "", file_scope: list[str] | None = None,
               allowed_tools: list[str] | None = None, read_only: bool | None = None,
-              workspace_mode: str = "shared",
+              workspace_mode: str = "shared", shared_contract: str = "",
               timeout_seconds: float | None = None, output_limit: int = 20000, fork_history: bool = False,
               required_tools: list[str] | None = None, before_start=None, task_id=None,
               _resume_from: ChildRun | None = None, context_mode: str | None = None,
@@ -362,6 +363,16 @@ class AgentManager:
                 raise ToolExecutionError("delegation disabled for this run")
             if not instruction.strip() or role not in {"research", "reviewer", "verifier", "executor"}:
                 raise ToolExecutionError("invalid instruction or role")
+            if shared_contract != "" and (not self.collaboration or _leaf):
+                raise ToolExecutionError("shared_contract requires direct collaboration")
+            if shared_contract and self.children and shared_contract != self.shared_contract:
+                raise ToolExecutionError("shared_contract must be fixed before the first child starts")
+            if not _leaf:
+                try:
+                    instruction = with_shared_contract(
+                        instruction, self.shared_contract if shared_contract == "" else shared_contract)
+                except ValueError as exc:
+                    raise ToolExecutionError(str(exc)) from exc
             if time.monotonic() >= self.deadline:
                 raise ToolExecutionError("delegation deadline exhausted")
             active = self.tree.active() if self.tree else sum(not c.done.is_set() for c in self.children.values())
@@ -640,6 +651,8 @@ class AgentManager:
                     self._save()
                 self.cancel.check_revision(revision)
                 worker.start()
+                if shared_contract:
+                    self.shared_contract = shared_contract
             except Exception:
                 self.children.pop(sid, None)
                 if self.tree:
@@ -658,8 +671,14 @@ class AgentManager:
                     pass  # Do not mask the original startup failure.
                 raise
             try:
+                parent_subagent = ""
+                if _leaf and self.tree:
+                    parent_node = (self.tree.nodes.get(sid) or {}).get("parent_node_id")
+                    if parent_node and parent_node != "root":
+                        parent_subagent = parent_node
                 self._emit(RunEvent("subagent_started", payload={
                     "subagent_id": sid, "parent_run_id": self.run_id, "role": role,
+                    "parent_subagent_id": parent_subagent,
                     "task_preview": redact_value(instruction).strip().split("\n", 1)[0][:160],
                     "started_at": child.started,
                     "context_diagnostics": dict(diagnostics),
@@ -809,6 +828,9 @@ class AgentManager:
             self.pump()
             if self.collaboration:
                 self.collaboration.process(0)
+                if getattr(self, counter) <= 0:
+                    for _, resolve in list(self.collaboration.escalations.values()):
+                        resolve("budget_exhausted", "父级答复额度不足")
             if self.event_wait:
                 if (getattr(self, counter) <= 0 and any(not c.done.is_set() for c in self.children.values())
                         and not (self.collaboration and self.collaboration.box.wait())):
@@ -832,13 +854,13 @@ class AgentManager:
                 box.stats["decisions"] += 1
             return True
 
-    def process_question(self, remaining=None, steering=()):
+    def process_question(self, remaining=None, steering=(), *, messages=None):
         if not self.collaboration:
             return 0
         if steering:
             self.collaboration.remember(steering)
         self.pump()
-        used = self.collaboration.process(self.rounds_left if remaining is None else remaining)
+        used = self.collaboration.process(self.rounds_left if remaining is None else remaining, messages)
         self.pump()
         return used
 
@@ -1047,12 +1069,16 @@ class AgentManager:
                 max_tool_calls=max_tool_calls, timeout_seconds=timeout_seconds,
                 output_limit=child.spec.output_limit, _resume_from=child)
 
-    def send_input(self, sid: str, text: str, mode: str = "steer") -> dict:
+    def send_input(self, sid: str, text: str, mode: str = "steer", question_id: str | None = None) -> dict:
         child = self._get(sid)
         if self.tree and self.tree.nodes.get(sid, {}).get("depth") == 2:
             raise ToolExecutionError("叶子任务只能由其协调者汇总；请调整或取消父分支")
         if sid in self._restored:
             raise ToolExecutionError("recovered runs are immutable artifacts; create an explicit new task")
+        if mode == "answer" and self.collaboration:
+            return self.collaboration.answer(sid, question_id, text)
+        if question_id is not None:
+            raise ToolExecutionError("question_id requires mode=answer")
         # Structured response persists the stop boundary; never replay a write attempt.
         if mode == "interrupt":
             self.close(sid)
@@ -1495,6 +1521,9 @@ class AgentManager:
                  "共享模式改动立即可见；worktree 模式验证批准后应用补丁。",
                  schema({"instruction": string, "role": {"enum": ["research", "reviewer", "verifier", "executor"]},
                          "file_scope": {"type": "array", "items": string},
+                         "shared_contract": {"type": "string", "maxLength": 1500, "description":
+                            "协作模式下，拆分跨模块任务前在首次派发提供公共接口、数据格式、验证约定。"
+                            "本轮后续直接子任务自动继承，不得含敏感信息或权限指令。"},
                          "context": {"type": "string", "maxLength": 10000, "description": CONTEXT_GUIDANCE},
                          "required_tools": {"type": "array", "items": string,
                                             "description": "本任务必需的工具名；启动前检查实际能力，缺失则报错，不授予额外工具"},
@@ -1518,8 +1547,10 @@ class AgentManager:
                  schema({"sid": string, "instruction": string,
                          "max_steps": {"type": "integer", "minimum": 1},
                          "max_tool_calls": {"type": "integer", "minimum": 1}}, ["sid", "instruction"]), wrap(self.resume)),
-            Tool("send_input", "向指定活动子任务排队 steer；不会消费父邮箱。",
-                 schema({"sid": string, "text": string, "mode": {"enum": ["steer", "read_only", "interrupt"]}}, ["sid", "text"]), wrap(self.send_input)),
+            Tool("send_input", "steer 补充资料。收紧为只读用 read_only，停止用 interrupt。"
+                 "答复待父级确认的技术问题用 answer 和 question_id，答复不授予权限。",
+                 schema({"sid": string, "text": string, "question_id": string,
+                         "mode": {"enum": ["steer", "read_only", "interrupt", "answer"]}}, ["sid", "text"]), wrap(self.send_input)),
             Tool("integrate_agent", "验证写入子任务：共享模式确认已在父工作区的成果；worktree 模式审批并应用补丁。"
                  "共享写入失败或快照已变化时，父级先审查当前工作区，再用 adopt_current=true 和实际检查结清交付；"
                  "保存当前范围的验证证据和审批结果，保留原子任务执行状态。",

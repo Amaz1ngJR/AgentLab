@@ -1,9 +1,10 @@
 """Planner 生成的声明式执行计划及其安全校验。"""
 from __future__ import annotations
 
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, replace
 from typing import Any
 
+from app.agent.delegation_context import with_shared_contract
 from app.agent.subagents import SubagentSpec
 from app.agent.tasks import PENDING, Task
 
@@ -134,6 +135,8 @@ def parse_execution_plan(obj: dict[str, Any], goal: str, *,
         spec = _parse_spec(raw, task_id, budget_defaults or {}) if executor == "subagent" else None
         task.execution = {"executor": executor}
         if spec is not None:
+            if spec.instruction and "shared_contract" in obj:
+                spec = replace(spec, instruction=with_shared_contract(spec.instruction, obj["shared_contract"]))
             task.execution["subagent"] = asdict(spec)
             if raw["subagent"].get("can_delegate") is True:
                 task.execution["can_delegate"] = True

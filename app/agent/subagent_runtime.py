@@ -117,6 +117,10 @@ class RestrictedToolRegistry(ToolRegistry):
 
     def _record_read(self, name, args, result):
         if name in {"read_file", "read_files", "code_search", "list_dir"} and not result[1]:
+            if self.channel and name in {"read_file", "code_search"}:
+                from app.util.redact import redact
+                excerpt = redact(result[0])[:1000]
+                self.channel.read_context.append(redact(str(args.get("path", ".")))[:200] + "\n" + excerpt)
             normalized = dict(args)
             if self.workspace is not None and name != "read_files":
                 normalized["path"] = str((self.workspace / Path(args.get("path") or ".").expanduser()).resolve())
@@ -410,9 +414,10 @@ class SubagentRuntimeFactory:
         if self.preserve_system:
             child._system = self.parent_system
         instruction = spec.instruction
-        if spec.file_scope:
+        if spec.file_scope and not spec.read_only:
             paths = "\n".join(f"- {path}" for path in spec.file_scope)
-            instruction += ("\n\n本次委派允许写入的路径：\n" + paths
+            instruction += ("\n\nfile_scope 仅限制写入。可用已授权的只读工具查阅工作区内相关接口、文档和测试。"
+                            "提问时附上查到的依据。只允许写入以下路径\n" + paths
                             + "\n若目标必须写到其他路径，请向父级说明所需路径。")
         from app.models.codex_turn import codex_turn_scope
         try:

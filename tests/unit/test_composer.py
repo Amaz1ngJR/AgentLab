@@ -288,7 +288,7 @@ def test_narrow_composer_keeps_activity_and_shortcuts_visible(auto_enabled, stat
     assert any("Enter 补充 · Esc 停止" in row for row in rows)
     assert any("Ctrl+O 查看最近输出" in row for row in rows)
     assert any(f"Ctrl+A 自动执行{state}" in row for row in rows)
-    assert any("↳ 执行中 #abcdef  检查缓存" in row for row in rows)
+    assert any("└─ ↳ 执行中 #abcdef  检查缓存" in row for row in rows)
     assert any("ACTIVE_PROFILE=crs_gpt" in row for row in rows)
     assert "ACTIVE_PROFILE=llm_gpt" in idle_toolbar
 
@@ -315,7 +315,7 @@ def test_subagent_lifecycle_updates_the_live_toolbar(monkeypatch):
         }))
         toolbar = "".join(text for _, text in view.hints())
         assert "主 Agent · 子任务 1" in toolbar
-        assert "↳ 执行中 #abcdef  检查缓存 · research" in toolbar
+        assert "└─ ↳ 执行中 #abcdef  检查缓存 · research" in toolbar
         clock[0] += 12
         child = {"subagent_id": "parent-abcdef", "child_event": True}
         cli._print_run_event(RunEvent("subagent_progress", payload={**child, "output_tokens": 36580}))
@@ -337,6 +337,42 @@ def test_subagent_lifecycle_updates_the_live_toolbar(monkeypatch):
         assert len(redrawn) == 4
         view.reset_subagents()
         assert "子任务" not in "".join(text for _, text in view.hints())
+
+
+def test_subagent_tree_renders_parent_child_connectors():
+    with create_pipe_input() as pipe:
+        view = configure_composer(PromptSession(input=pipe, output=DummyOutput()))
+        view.running = True
+        view.update_subagent({"subagent_id": "parent-aaa111", "task_preview": "协调"})
+        view.update_subagent({"subagent_id": "parent-bbb222", "task_preview": "汇总"})
+        view.update_subagent({"subagent_id": "parent-ccc333", "task_preview": "收尾"})
+        view.update_subagent({"subagent_id": "leaf-ddd444", "task_preview": "只读调查",
+                              "parent_subagent_id": "parent-aaa111"})
+        view.update_subagent({"subagent_id": "leaf-eee555", "task_preview": "核对证据",
+                              "parent_subagent_id": "parent-ccc333"})
+        lines = "".join(text for _, text in view.subagent_fragments(100, 10)).lstrip("\n").splitlines()
+    assert lines[0] == "主 Agent · 子任务 5"
+    rows = {line.split("#")[1][:6]: line for line in lines[1:]}
+    assert rows["aaa111"].startswith("├─ ↳ 执行中 #aaa111")
+    assert rows["ddd444"].startswith("│  ⎿ ↳ 执行中 #ddd444")
+    assert rows["bbb222"].startswith("├─ ↳ 执行中 #bbb222")
+    assert rows["ccc333"].startswith("└─ ↳ 执行中 #ccc333")
+    assert rows["eee555"].startswith("   ⎿ ↳ 执行中 #eee555")
+
+
+def test_subagent_tree_counts_hidden_descendants_in_summary():
+    with create_pipe_input() as pipe:
+        view = configure_composer(PromptSession(input=pipe, output=DummyOutput()))
+        view.running = True
+        view.update_subagent({"subagent_id": "parent-aaa111", "task_preview": "协调"})
+        view.update_subagent({"subagent_id": "parent-bbb222", "task_preview": "汇总"})
+        view.update_subagent({"subagent_id": "leaf-ddd444", "task_preview": "只读调查",
+                              "parent_subagent_id": "parent-aaa111"})
+        lines = "".join(text for _, text in view.subagent_fragments(100, 3)).lstrip("\n").splitlines()
+    assert lines[0] == "主 Agent · 子任务 3 · +1"
+    assert lines[1].startswith("├─ ↳ 执行中 #aaa111")
+    assert lines[2].startswith("│  ⎿ ↳ 执行中 #ddd444")
+    assert len(lines) == 3
 
 
 def test_compaction_clock_advances_between_events_and_across_chunks(monkeypatch):

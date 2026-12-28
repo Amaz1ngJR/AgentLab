@@ -521,6 +521,34 @@ class Executor:
                 on_auto_execute()
         return approval_result
 
+    def answer_planned_question(self, messages, *, system, cancel, usage_acc, on_actual_model):
+        """Use the owner's context without giving a worker control of the scheduler."""
+        manager = delegated_manager(self._tools)
+        pending = manager.collaboration.escalations
+        qid = next(reversed(pending))
+        question, resolve = pending[qid]
+        tool = self._tools.get("send_input")
+        try:
+            if not tool or not manager.allowed or resolve():
+                return 0
+            manager.charge_parent_round()
+            response, _, _ = self._call_model_round(
+                Task(qid, "核对并答复子任务的技术问题"), messages, system=system,
+                tools=[tool.to_schema()], cancel=cancel, auto_execute=False,
+                usage_acc=usage_acc, on_actual_model=on_actual_model, defer_text=True)
+            if len(response.tool_calls) == 1:
+                call = response.tool_calls[0]
+                args = call.arguments
+                if (call.name == "send_input" and isinstance(args, dict)
+                        and args.get("sid") == question.child_run_id and args.get("question_id") == qid
+                        and args.get("mode") == "answer" and not tool.validate_arguments(args)):
+                    self._tools.execute("send_input", args, cancel=cancel)
+            return 1
+        finally:
+            if qid in pending:
+                resolve("blocked", "父级未能确认技术问题")
+                manager.pump()
+
     def run_task(
         self,
         task: Task,
@@ -578,7 +606,7 @@ class Executor:
             if manager is not None:
                 manager.deliver(messages)
                 model_rounds += manager.process_question(
-                    None if manager.long_run else max_steps - model_rounds + 1, steering)
+                    None if manager.long_run else max_steps - model_rounds + 1, steering, messages=messages)
                 if manager.collaboration and manager.cancel.has_steering:
                     updates = apply_steering(cancel, messages)
                     manager.collaboration.remember(updates)

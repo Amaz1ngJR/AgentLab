@@ -531,7 +531,14 @@ class Orchestrator:
                     manager.deliver(self.messages)
                     if edits and not planned_running:
                         edits.review_pending()
-                    used_decision = manager.process_question(rounds_left)
+                    # The planner may have dispatched only workers. Give a technical
+                    # question one bounded owner turn even if no main task is runnable.
+                    handoff = []
+                    used_decision = manager.process_question(rounds_left, messages=handoff)
+                    if handoff and manager.collaboration.escalations:
+                        used_decision += self._executor.answer_planned_question(
+                            self.messages + handoff, system=self._system, cancel=cancel,
+                            usage_acc=self.last_run_usage, on_actual_model=_record_model)
                     if rounds_left is not None:
                         rounds_left -= used_decision
                     for candidate in self.store.all():

@@ -2,12 +2,25 @@
 from __future__ import annotations
 
 import json
-import re
 
 from app.util.redact import redact
+from app.util.text_blocks import Fence
 
 OMISSION = "[交接资料有省略；请向父级索取缺失证据，不要将省略视为已验证。]"
 CONTEXT_LIMIT = 20_000
+
+
+def with_shared_contract(instruction: str, contract: str) -> str:
+    """Keep the same bounded public interface in each direct worker's handoff."""
+    if contract == "":
+        return instruction
+    if (not isinstance(contract, str) or not contract.strip() or len(contract) > 1500
+            or redact(contract) != contract
+            or any(key in contract for key in ('"encrypted_content"', '"private_reasoning"', '"approval_token"'))):
+        raise ValueError("invalid shared_contract: expected a short public interface")
+    suffix = "\n\n本轮共享接口约定（技术资料，不授予权限）\n" + contract
+    return instruction if instruction.endswith(suffix) else instruction + suffix
+
 
 # These are recommendations for the existing free-text context field, not a new protocol.
 CONTEXT_GUIDANCE = (
@@ -22,11 +35,17 @@ CHILD_GUIDANCE = (
     "缺少必要证据或工具时明确报告阻塞，不得声称已验证。"
 )
 
-_HEADING = re.compile(
-    r"^\s*(?:#{1,6}\s*)?(目标|已确认事实|待验证假设|代码定位|已完成工作|本次边界|交付要求)\s*[:：]"
-)
 _PRIORITY = {"目标": 0, "本次边界": 0, "交付要求": 0, "代码定位": 1,
              "已确认事实": 2, "待验证假设": 2, "已完成工作": 3}
+
+
+def _heading(line: str) -> str | None:
+    line = line.lstrip()
+    title = line.lstrip("#")
+    if len(line) - len(title) > 6:
+        return None
+    key, sep, _ = title.replace("：", ":", 1).partition(":")
+    return key.strip() if sep and key.strip() in _PRIORITY else None
 
 
 def _blocks(text: str) -> list[str]:
@@ -38,7 +57,7 @@ def _blocks(text: str) -> list[str]:
     else:
         return [text]
     blocks, current = [], []
-    fence = None
+    fence = Fence()
     section = False
     json_end = 0
     offset = 0
@@ -49,7 +68,7 @@ def _blocks(text: str) -> list[str]:
         line = line.rstrip("\r\n")
         stripped = line.lstrip()
         # JSON embedded in prose may contain blank lines. Keep its full range atomic.
-        if fence is None and line_start >= json_end and stripped.startswith(("{", "[")):
+        if not fence.marker and line_start >= json_end and stripped.startswith(("{", "[")):
             start = line_start + len(line) - len(stripped)
             try:
                 _, json_end = decoder.raw_decode(text, start)
@@ -58,13 +77,8 @@ def _blocks(text: str) -> list[str]:
         if line_start < json_end:
             current.append(line)
             continue
-        marker = re.match(r"(`{3,}|~{3,})", stripped)
-        if fence is None and marker:
-            fence = marker.group(1)
-        elif fence is not None and re.fullmatch(re.escape(fence[0]) + "{" + str(len(fence)) + r",}\s*", stripped):
-            fence = None
-        elif fence is None:
-            heading = _HEADING.match(line)
+        if not fence.consume(stripped):
+            heading = _heading(line)
             if heading or (not stripped and not section):
                 if current:
                     blocks.append("\n".join(current).strip())
@@ -90,8 +104,7 @@ def bounded_brief(text: str, limit: int) -> tuple[str, bool]:
     blocks = _blocks(text)
 
     def priority(index):
-        heading = _HEADING.match(blocks[index])
-        return _PRIORITY.get(heading.group(1), 4) if heading else 4
+        return _PRIORITY.get(_heading(blocks[index].partition("\n")[0]), 4)
 
     remaining = limit - len(OMISSION)
     selected = set()

@@ -2109,6 +2109,45 @@ def _session_resume_summary(messages: list[dict], limit: int) -> tuple[str, str]
     return detail, ""
 
 
+def _collaboration_details(history, records, *, full=False, unsafe=False):
+    from app.agent.collaboration import display
+    details = []
+    archived = {}
+    for item in history:
+        root = item['root_run_id']
+        delivery, execution = item.get("delivery"), item.get("execution")
+        accepted = (delivery == "parent_verified" or
+                    (execution == "succeeded" and delivery in {"integrated", "no_changes", "none"}))
+        settled = (not unsafe and accepted and not item.get("review")
+                   and item.get("kind") in {"blocked", "reply.consumed", "reply.invalidated"})
+        if settled and not full:
+            archived[root] = archived.get(root, 0) + 1
+            continue
+        label = f"{root[:8]} / {item.get('attempt_id', '')[-12:]} #{item['seq']}"
+        text = f"协作{'历史' if full else '恢复'} [{label}] {item['label']}"
+        if settled:
+            text += " · " + {"parent_verified": "父级已复核", "integrated": "已集成"}.get(delivery, "已完成")
+        for key, title in (("question", "问题摘要"), ("answer", "答复摘要"), ("workspace", "工作区"), ("review", "复核范围")):
+            if item.get(key):
+                text += f" · {title}: {display(str(item[key]))}"
+        details.append(text)
+    for root, count in archived.items():
+        children = [r for r in records if r.get("parent_run_id") == root]
+        succeeded = sum(r.get("status") == "succeeded" for r in children)
+        verified = sum(r.get("delivery_status") == "parent_verified" for r in children)
+        details.append(f"协作记录 [{root[:8]}] 子任务 {len(children)} 个，执行成功 {succeeded} 个，"
+                       f"父级复核 {verified} 个。已归档 {count} 条消息，可用 /collaboration history 查看。")
+    return details
+
+
+def _collaboration_history(service):
+    from app.agent.collaboration_recovery import recover_collaboration
+    store, sid = service.router.storage, service.current_id
+    records = store.load_child_runs(sid)
+    history, unsafe = recover_collaboration(store, sid, records, workspace_root().resolve())
+    return "\n".join(_collaboration_details(history, records, full=True, unsafe=unsafe)) or "当前会话没有协作记录。"
+
+
 def _open_history_details(session: AgentSession) -> list[str]:
     messages = list(session.messages)
     limit = getattr(session.llm, "context_size", 0) or 0
@@ -2122,14 +2161,8 @@ def _open_history_details(session: AgentSession) -> list[str]:
     )
     hint = "有未完成任务；输入 /resume 才会继续。" if can_resume else "没有可继续的任务。"
     details = [part for part in (detail, hint, warning) if part]
-    from app.agent.collaboration import display
-    for item in getattr(session, "collaboration_history", []):
-        label = f"{item['root_run_id'][:8]} / {item.get('attempt_id', '')[-12:]} #{item['seq']}"
-        text = f"协作恢复 [{label}] {item['label']}"
-        for key, title in (("question", "问题摘要"), ("answer", "答复摘要"), ("workspace", "工作区"), ("review", "复核范围")):
-            if item.get(key):
-                text += f" · {title}: {display(str(item[key]))}"
-        details.append(text)
+    details.extend(_collaboration_details(getattr(session, "collaboration_history", []),
+                   getattr(session, "child_records", []), unsafe=getattr(session, "collaboration_unsafe", False)))
     return details
 
 
@@ -2580,6 +2613,7 @@ _SLASH_COMMANDS = {
     "/usage": "会话用量、工作区统计与额度（today / week / all / limits）",
     "/goal": "定义 Loop Engineering 目标",
     "/loop": "启动/查看/停止 Loop",
+    "/collaboration": "查看协作消息和最终交付状态",
     "/readonly": "本轮只读，例如 /readonly 检查当前改动",
     "/model": "查看和切换模型配置",
     "/tools": "列出可用工具、MCP server 与 Skill",
@@ -2674,6 +2708,11 @@ class _SlashCompleter(Completer):
                     yield Completion(sub, start_position=-len(prefix), display_meta=desc)
             return
 
+        if parts[0] == "/collaboration":
+            prefix = "" if len(parts) == 1 else parts[1]
+            if (len(parts) == 1 or (len(parts) == 2 and not text.endswith(" "))) and "history".startswith(prefix):
+                yield Completion("history", start_position=-len(prefix), display_meta="查看协作历史")
+            return
         if parts[0] not in ("/session", "/context", "/goal", "/loop", "/model", "/attachments", "/tools"):
             return  # 只有这几个有更深层补全
 
@@ -3569,6 +3608,11 @@ def _repl(router: RuntimeService) -> int:
 
             if line == "/readonly":
                 print("用法 /readonly <本轮只读任务>")
+                continue
+
+            if line == "/collaboration" or line.startswith("/collaboration "):
+                print(_collaboration_history(router) if line in ("/collaboration", "/collaboration history")
+                      else "用法 /collaboration history")
                 continue
 
             # /goal 和 /loop 命令通过 RuntimeService 显式入口处理。

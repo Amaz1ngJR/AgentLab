@@ -47,6 +47,7 @@ class _SubagentProgress:
     started: float = 0.0
     elapsed: float | None = None
     output_tokens: int | None = None
+    parent: str = ""
 
 
 def _terminated_state(*, cancelled: bool, failed: bool, run_status: str | None) -> tuple[str, str]:
@@ -145,7 +146,41 @@ class ComposerLayout:
                 task=payload.get("task_preview") or previous.task, status=status,
                 activity=previous.activity if activity is None else activity,
                 elapsed=elapsed, output_tokens=output_tokens,
+                parent=payload.get("parent_subagent_id") or previous.parent,
             )
+
+    @staticmethod
+    def _subagent_tree(agents):
+        """按 parent 聚合成树，返回 DFS 序的 (sid, prefix)。父级在前，同级运行中优先。"""
+        by_id = dict(agents)
+        children: dict[str, list[str]] = {}
+        roots: list[str] = []
+        for sid, agent in agents:
+            parent = agent.parent if agent.parent in by_id and agent.parent != sid else ""
+            (children.setdefault(parent, []).append(sid) if parent else roots.append(sid))
+        order = sorted(roots, key=lambda s: by_id[s].status != "running")
+        lines: list[tuple[str, str]] = []
+        visited: set[str] = set()
+
+        def walk(sids, ancestor_last):
+            pending = sorted([s for s in sids if s not in visited],
+                             key=lambda s: by_id[s].status != "running")
+            for index, sid in enumerate(pending):
+                if sid in visited:
+                    continue
+                visited.add(sid)
+                last = index == len(pending) - 1
+                if ancestor_last:
+                    prefix = "".join("   " if done else "│  " for done in ancestor_last) + "⎿ "
+                else:
+                    prefix = "└─ " if last else "├─ "
+                lines.append((sid, prefix))
+                nested = children.get(sid)
+                if nested:
+                    walk(nested, ancestor_last + [last])
+
+        walk(order, [])
+        return lines
 
     def subagent_fragments(self, width, rows):
         if not self.running or rows < 2:
@@ -154,19 +189,21 @@ class ComposerLayout:
             agents = list(self._subagents.items())
         if not agents:
             return []
-        agents.sort(key=lambda entry: entry[1].status != "running")
+        by_id = dict(agents)
+        lines = self._subagent_tree(agents)
         hidden = max(0, len(agents) - (rows - 1))
         summary = f"主 Agent · 子任务 {len(agents)}"
         if hidden:
             summary += f" · +{hidden}"
         fragments = [("class:composer.hint", "\n" + truncate_to_width(summary, width))]
         now = time.monotonic()
-        for sid, agent in agents[:rows - 1]:
+        for sid, prefix in lines[:rows - 1]:
+            agent = by_id[sid]
             marker, label, color = _SUBAGENT_STATES.get(agent.status, ("·", "已结束", "hint"))
             style = "class:composer.hint" if color == "hint" else f"class:composer.agent.{color}"
             action = agent.activity if agent.status == "running" else ""
             detail = " · ".join(part for part in (action or agent.task, agent.role) if part)
-            text = f"{marker} {label} #{sid[-6:]}  {detail}".rstrip()
+            text = f"{prefix}{marker} {label} #{sid[-6:]}  {detail}".rstrip()
             text = "".join(ch if ch.isprintable() else " " for ch in text)
             if width >= 55:
                 elapsed = agent.elapsed if agent.elapsed is not None else now - agent.started

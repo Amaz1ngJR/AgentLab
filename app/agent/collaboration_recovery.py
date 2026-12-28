@@ -112,6 +112,7 @@ class CollaborationJournal:
 LABELS = {
     "question.accepted": "中断，问题未答",
     "decision.started": "决策结果未知，保留预留额度",
+    "decision.escalated": "转交父级后中断，技术问题未答",
     "reply.prepared": "已答复，送达未知",
     "reply.consumed": "子任务已收到答复",
     "reply.invalidated": "答复已失效",
@@ -181,6 +182,10 @@ def recover_collaboration(store, session_id, records, workspace):
                     seen.add(sid)
                     item = latest.setdefault(mid, dict(root_run_id=root, attempt_id=sid, message_id=mid))
                     item.update(seq=cursor, kind=event["kind"], label=LABELS[event["kind"]])
+                    # Preserve the original event. Execution and subsequent acceptance
+                    # are separate facts, even when the parent adopted a failed writer.
+                    if not group:
+                        item.update(execution=child.get("status"), delivery=child.get("delivery_status"))
                     if group:
                         payload = event["payload"]
                         if event["kind"].startswith("plan."):

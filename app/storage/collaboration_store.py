@@ -126,7 +126,7 @@ class CollaborationStore:
 
     def _append_event(self, con, session_id, event):
         root, epoch = event["root_run_id"], event["epoch"]
-        if event["kind"] not in GROUP_KINDS | {"question.accepted", "decision.started", "reply.prepared", "blocked",
+        if event["kind"] not in GROUP_KINDS | {"question.accepted", "decision.started", "decision.escalated", "reply.prepared", "blocked",
                                 "reply.consumed", "reply.invalidated", "attempt.resumed"}:
             raise ValueError("unsupported collaboration transition")
         identity = (session_id, root, event["event_id"])

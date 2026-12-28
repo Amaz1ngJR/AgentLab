@@ -69,7 +69,8 @@ def test_explicit_continuation_has_new_attempt_and_epoch(tmp_path):
 
 
 def test_router_reopen_is_display_only(tmp_path):
-    from app.cli import _open_history_details
+    from types import SimpleNamespace
+    from app.cli import _collaboration_history, _open_history_details
     llm = parent()
     plan = {"version": 1, "tasks": [{"id": "a", "content": "调查", "executor": "subagent",
         "subagent": {"id": "c", "role": "research", "read_only": True, "instruction": "调查",
@@ -90,7 +91,10 @@ def test_router_reopen_is_display_only(tmp_path):
                 router = SessionRouter(db, factory, {})
                 assert router.switch(sid)
                 details = _open_history_details(router.current)
-                assert sum("子任务已收到答复" in line for line in details) == 1
+                assert sum("/collaboration history" in line for line in details) == 1
+                assert "子任务已收到答复" not in str(details)
+                history = _collaboration_history(SimpleNamespace(router=router, current_id=sid))
+                assert history.count("子任务已收到答复") == 1 and "use task_id" in history
                 assert "use task_id" not in str(router.current.messages)
                 assert len(llm.decision.calls) == len(llm.workers) == 1
         finally:

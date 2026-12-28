@@ -1625,7 +1625,7 @@ class AgentSession:
                 if manager is not None:
                     manager.deliver(messages)
                     step_index += manager.process_question(
-                        None if self._auto_execute_enabled else max_steps - step_index)
+                        None if self._auto_execute_enabled else max_steps - step_index, messages=messages)
                     if manager.collaboration and manager.cancel.has_steering:
                         steering.extend(consume_steering())
                     manager.charge_parent_round()
