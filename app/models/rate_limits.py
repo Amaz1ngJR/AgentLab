@@ -20,6 +20,15 @@ def _number(value):
     return None
 
 
+def retry_delay(fields):
+    """Read explicit stream error fields, in seconds or milliseconds."""
+    for key, divisor in (("retry_after_seconds", 1), ("retry_after", 1), ("retry_after_ms", 1000)):
+        value = _number(fields.get(key))
+        if value is not None and value / divisor <= 366 * 86400:
+            return value / divisor
+    return None
+
+
 def _timestamp(value):
     # Leave room for timezone conversion, even with malformed provider dates.
     return value if value and 0 < value < 253402214400 else None

@@ -144,6 +144,12 @@ class TestCanonicalUrl:
         assert _extract_canonical_url(html, "https://example.com/page") == \
             "https://example.com/canonical"
 
+    def test_ignores_script_and_comment_and_decodes_entities(self):
+        html = ("<!-- <link rel=canonical href='/comment'> -->"
+                "<script>const s = '<link rel=canonical href=/script>'</script>"
+                "<link title='>' REL = canonical href='/real?a=1&amp;b=2'>")
+        assert _extract_canonical_url(html, "https://example.com/page") == "https://example.com/real?a=1&b=2"
+
     def test_private_canonical_falls_back_to_final_url(self):
         html = '<link rel="canonical" href="http://127.0.0.1/internal">'
         assert _extract_canonical_url(html, "https://example.com/page") == \

@@ -11,7 +11,7 @@ from app.models.append_prefix import INSTRUCTION
 from app.models.capabilities import CapabilityCache
 from app.models.openai_adapter import _repair_responses_tool_pairs
 from app.models.provider_retry import call_with_retry, classify_provider_error
-from app.models.rate_limits import observe_limits
+from app.models.rate_limits import observe_limits, retry_delay
 from app.models.request_audit import emit_request_event, request_usage_fields, start_request
 from app.agent.tree_meter import check_send, native_usage, sending
 from app.util.redact import redact
@@ -94,10 +94,7 @@ def _stream_failure(event):
     fields = error if isinstance(error, dict) else getattr(error, "__dict__", {})
     reason = getattr(getattr(response, "incomplete_details", None), "reason", None)
     code = _safe_code(fields.get("code") or reason, event.type)
-    delay = fields.get("retry_after_seconds", fields.get("retry_after"))
-    if not isinstance(delay, (float, int)):
-        match = re.search(r"try again in ([0-9]+(?:\.[0-9]+)?)s", str(fields.get("message", "")), re.I)
-        delay = float(match[1]) if match else None
+    delay = retry_delay(fields)
     transient = code in {"server_error", "server_is_overloaded", "service_unavailable",
                          "overloaded", "rate_limit_exceeded", "temporarily_unavailable"}
     return NativeCompactionError(f"原生压缩流失败 ({code})", code=code,

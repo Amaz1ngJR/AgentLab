@@ -26,10 +26,10 @@ from __future__ import annotations
 import hashlib
 import ipaddress
 import json
-import re
 import socket
 import time
 from datetime import datetime, timezone
+from html.parser import HTMLParser
 from typing import Any, Optional
 from urllib.parse import urljoin, urlparse
 
@@ -106,19 +106,35 @@ def _validate_public_http_url(url: str) -> Optional[str]:
     return None
 
 
+class _CanonicalLinks(HTMLParser):
+    def __init__(self):
+        super().__init__()
+        self.links = []
+
+    def handle_starttag(self, tag, attrs):
+        if tag != "link":
+            return
+        fields = dict(attrs)
+        href = (fields.get("href") or "").strip()
+        if href and "canonical" in (fields.get("rel") or "").casefold().split():
+            self.links.append(href)
+
+
 def _extract_canonical_url(html: str, final_url: str) -> str:
     """提取页面 canonical URL；属性顺序无关，且目标必须仍是公网 HTTP(S)。"""
-    for tag_match in re.finditer(r"<link\b[^>]*>", html, flags=re.IGNORECASE):
-        tag = tag_match.group(0)
-        rel = re.search(r'\brel=["\']([^"\']+)["\']', tag, re.IGNORECASE)
-        if not rel or "canonical" not in rel.group(1).lower().split():
+    parser = _CanonicalLinks()
+    try:
+        parser.feed(html)
+        parser.close()
+    except (AssertionError, ValueError):
+        return final_url
+    for href in parser.links:
+        try:
+            candidate = urljoin(final_url, href)
+            if _validate_public_http_url(candidate) is None:
+                return candidate
+        except ValueError:
             continue
-        href = re.search(r'\bhref=["\']([^"\']+)["\']', tag, re.IGNORECASE)
-        if not href:
-            continue
-        candidate = urljoin(final_url, href.group(1).strip())
-        if _validate_public_http_url(candidate) is None:
-            return candidate
     return final_url
 
 

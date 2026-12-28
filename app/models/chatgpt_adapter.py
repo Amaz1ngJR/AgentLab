@@ -4,7 +4,6 @@ from __future__ import annotations
 import copy
 from contextlib import ExitStack, contextmanager, suppress
 import json
-import re
 from threading import Lock, Thread
 
 from app.agent.cancel import close_on_cancel
@@ -451,7 +450,7 @@ class ChatGPTAdapter:
         if code not in {"unsupported_parameter", "unknown_parameter", "invalid_request_error",
                         "unsupported_value", "invalid_value"}:
             return False
-        if not isinstance(param, str) or re.split(r"[.\[]", param, maxsplit=1)[0] != "include":
+        if not isinstance(param, str) or param.partition(".")[0].partition("[")[0] != "include":
             return False
         self._include_rejected = True
         if audit is not None:
@@ -466,7 +465,7 @@ class ChatGPTAdapter:
         still tells the model to call the tool."""
         if not required or status not in {None, 400} or not isinstance(param, str):
             return False
-        if re.split(r"[.\[]", param, maxsplit=1)[0] not in {"tools", "tool_choice"}:
+        if param.partition(".")[0].partition("[")[0] not in {"tools", "tool_choice"}:
             return False
         self._required_mode_rejected = True
         if audit is not None:
