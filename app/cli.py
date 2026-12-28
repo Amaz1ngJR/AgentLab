@@ -58,6 +58,8 @@ from app.agent.profiles import load_agent_profiles
 from app.agent.runtime import AgentSession, TurnEvent, build_system_prompt, format_record_time
 from app.agent.session_router import SessionRouter
 from app.agent.service import RuntimeService
+from app.agent.usage import input_counts, token_count
+from app.util.usage_display import PERIODS, format_report, usage_alerts
 from app.agent.tasks import TaskStore
 from app.config.loader import load_config, workspace_root
 from app.mcp.adapter import build_mcp_tools
@@ -105,26 +107,14 @@ def _fmt_tokens(n: int) -> str:
 
 def _format_request_usage(number: int, payload: dict) -> str:
     def tokens(key):
-        value = payload.get(key)
-        return value if type(value) is int and value >= 0 else None
+        return token_count(payload, key)
 
     def display(value):
         return "未知" if value is None else _fmt_tokens(value)
 
-    input_tokens = tokens("input_tokens")
+    input_tokens, cached, uncached = input_counts(payload)
     output_tokens = tokens("output_tokens")
-    cached = tokens("cached_tokens")
     cache_write = tokens("cache_creation_input_tokens")
-    uncached = None
-    if payload.get("provider") == "anthropic":
-        # Anthropic reports uncached input, cache reads and cache writes separately.
-        if input_tokens is not None and cached is not None and cache_write is not None:
-            uncached = input_tokens + cache_write
-            input_tokens = uncached + cached
-        else:
-            input_tokens = None
-    elif input_tokens is not None and cached is not None and cached <= input_tokens:
-        uncached = input_tokens - cached
     rate = f"{cached / input_tokens:.1%}" if input_tokens and uncached is not None else "未知"
     parts = [f"#{number}  in={display(input_tokens)} out={display(output_tokens)}",
              f"缓存命中={display(cached)} ({rate})", f"未命中={display(uncached)}"]
@@ -1115,6 +1105,24 @@ def _print_run_event(ev: RunEvent, panel_state: dict | None = None) -> None:
     避免 RUN_COMPLETED/RUN_FAILED 又重复打印面板。
     """
     kind = ev.kind
+    if kind == "tree_update":
+        p = ev.payload
+        print(f"  ↳ {p['transition']} · {p.get('role') or 'root'} / {p.get('profile') or '默认模型'}"
+              f" · 已用 {p['used']['rounds']} 轮、{p['used']['tools']} 次工具、{p['used']['tokens']} tokens"
+              f" · 冻结 {p['frozen']['tokens']} tokens", flush=True)
+        return
+    if kind == "collaboration_update":
+        from app.agent.collaboration import display
+        p = ev.payload
+        label = {"peer.accepted": "同级消息已接收", "peer.consumed": "同级消息已读",
+                 "peer.waiting": "等待同级回复", "peer.wait_ended": "结束同级等待",
+                 "plan.rejected": "计划变更已拒绝", "plan.superseded": "计划提案已失效",
+                 "peer.undeliverable": "同级消息未送达", "plan.proposed": "计划提案待审核",
+                 "plan.revised": "计划调整", "plan.patched": "计划补丁已提交"}.get(p["transition"], p["transition"])
+        detail = (f"v{p['revision']} · {p['reason']} · 影响任务 {p['affected']} · 原交付仍须按回执核验"
+                  if "revision" in p else f"{p.get('task_id') or '-'} · {p['message_id']}")
+        print(f"  ↳ {label} · {display(detail)}", flush=True)
+        return
     child_event = ev.payload.get("child_event")
     if _LIVE_INPUT is not None and child_event:
         activity = {
@@ -1488,6 +1496,18 @@ def _format_usage_summary(rows: list[dict]) -> str:
         )
     lines.append("输入、输出和明细采用各供应商口径，不可直接相加。费用：未知（未配置费率）。")
     return "\n".join(lines)
+
+
+def _handle_usage_command(service: RuntimeService, line: str) -> str:
+    args = line.split()[1:]
+    if args and (args[0] not in PERIODS or args[1:] not in ([], ["--global"])):
+        return "用法 /usage 或 /usage today|week|all|limits [--global]"
+    period = args[0] if args else "session"
+    report = service.usage_report(period, all_workspaces="--global" in args)
+    result = format_report(report, period)
+    if report.details:
+        result += "\n\n" + _format_usage_summary(report.details)
+    return result
 
 
 def _handle_context_command(session: AgentSession, line: str) -> str:
@@ -2557,7 +2577,7 @@ _SLASH_COMMANDS = {
     "/resume": "继续暂停的任务，或指定终端 ID 续接进程",
     "/session": "管理多 Agent 会话",
     "/context": "查看上下文预算 / 手动压缩",
-    "/usage": "查看当前会话按模型、用途和重试归因的用量",
+    "/usage": "会话用量、工作区统计与额度（today / week / all / limits）",
     "/goal": "定义 Loop Engineering 目标",
     "/loop": "启动/查看/停止 Loop",
     "/model": "查看和切换模型配置",
@@ -2637,6 +2657,20 @@ class _SlashCompleter(Completer):
             for cmd, desc in _SLASH_COMMANDS.items():
                 if cmd.startswith(word):
                     yield Completion(cmd, start_position=-len(word), display_meta=desc)
+            return
+
+        if parts[0] == "/usage":
+            prefix = "" if text.endswith(" ") else parts[-1]
+            args = parts[1:] if not prefix else parts[1:-1]
+            if not args:
+                options = PERIODS
+            elif len(args) == 1 and args[0] in PERIODS:
+                options = {"--global": "全部工作区"}
+            else:
+                return
+            for sub, desc in options.items():
+                if sub.startswith(prefix):
+                    yield Completion(sub, start_position=-len(prefix), display_meta=desc)
             return
 
         if parts[0] not in ("/session", "/context", "/goal", "/loop", "/model", "/attachments", "/tools"):
@@ -2937,12 +2971,16 @@ def _chat_with_cancel(
 
     def execute_chat():
         request_count = 0
+        warned = set()
 
         def show_usage(kind, payload):
             nonlocal request_count
             if kind == "model.request.finished":
                 request_count += 1
-                _emit_progress_notice(_format_request_usage(request_count, payload), marker="[request]")
+                text = _format_request_usage(request_count, payload)
+                if warning := usage_alerts(payload, warned):
+                    text += f" · {payload.get('model') or '模型'} · {warning}"
+                _emit_progress_notice(text, marker="[request]")
 
         if service is None:
             from app.models.request_audit import observe_model_requests
@@ -3507,7 +3545,7 @@ def _repl(router: RuntimeService) -> int:
                 continue
 
             if line == "/usage" or line.startswith("/usage "):
-                print(_format_usage_summary(router.current_usage_summary()) if line == "/usage" else "用法: /usage")
+                print(_handle_usage_command(router, line))
                 continue
 
             if line == "/context" or line.startswith("/context "):

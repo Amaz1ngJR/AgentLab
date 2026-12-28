@@ -161,12 +161,49 @@ agentlab -w . --image ./error.png -p "分析截图中的报错，给出排查步
 
 ### 子 Agent 进度与提问
 
-在 [config/models.yaml](config/models.yaml) 将顶层 `collaboration.enabled` 改为 `true`，重新加载配置后发起新的多 Agent 任务。默认关闭。支持隔离决策的父模型可为受管理子任务提供两个工具。
+[config/models.yaml](config/models.yaml) 中的 `collaboration: true` 为所有模型开启父子协作、同级通信、发现共享和动态计划，并将协作消息保存在本地数据库。设为 `false` 或省略此项即可关闭。重新加载配置后对新任务生效。旧版分项配置仍然有效。
+
+支持隔离决策的父模型可为受管理子任务提供两个工具。
 
 - `report_progress` 上报进展。终端每 10 秒合并展示，结束前刷新最后一条，不消耗父模型轮次。
 - `ask_parent` 在当前工作区等待答复。每个子运行最多提问 3 次，父级每轮运行最多决策 8 次，每次占用一个模型轮次并保留收尾额度。等待上限默认 60 秒。
 
-答复不能扩大权限。阻塞或超时会结束本次尝试，已有改动保留并按原有流程验证。关闭开关即可停用，未决问题不会跨进程重放。详见[协作方案与验证记录](docs/agent_collaboration.md)。
+答复不能扩大权限。阻塞或超时会结束本次尝试，已有改动保留并按原有流程验证。未决问题不会跨进程重放。
+
+### 运行树与角色模型（可选）
+
+`collaboration: true` 仍然使用单层委派和同模型 fork，不自动启用嵌套或切换模型。需要全局预算时，将这个布尔值替换为下面的映射，重新加载配置。建议先验证单层账本，然后单独打开角色路由或嵌套。
+
+```yaml
+collaboration:
+  enabled: true
+  event_wait: true
+  durable_messages: true
+  peer_messages: true
+  shared_findings: true
+  dynamic_plan: true
+  nested_agents: false         # 是否允许计划授权只读协调者继续委派
+  role_routing: false          # 是否按角色选择模型
+  role_profiles: {}            # 各角色可选的本机模型配置名，按优先顺序排列
+  tree_budget:
+    enabled: true              # 是否启用整棵运行树的共享预算
+    max_depth: 2               # 最大委派深度，根为 0
+    max_agents_total: 8        # 最多接受的子运行次数，包含重试
+    max_running: 4             # 整棵树最多同时执行的子任务数
+    max_per_model: 4           # 每个模型配置最多同时发送的请求数
+    max_model_rounds: 48       # 整棵树最多使用的模型轮次
+    max_tool_calls: 160        # 整棵树最多调用工具的次数
+    max_total_tokens: 120000   # 输入和输出合计的 token 预算
+    timeout_seconds: 900       # 整棵树最长运行秒数
+    reserve_root_rounds: 4     # 为主 Agent 收尾保留的模型轮次
+    reserve_root_tools: 8      # 为主 Agent 验证保留的工具调用次数
+    reserve_root_tokens: 12000 # 为主 Agent 收尾保留的 token 数
+    strict_tokens: false       # 是否拒绝无法证明请求上界的模型
+```
+
+开启 `nested_agents` 还需要 `dynamic_plan`，并在执行计划中同时声明 `execution.allow_nested_subagents: true` 和对应 `subagent.can_delegate: true`。只读 `research` 协调者可通过 `request_subtasks` 一次申请一至两个只读 `research` / `reviewer` 叶子。写入、测试命令和最终交付验证仍由根级控制。
+
+开启 `role_routing` 后，可将 `role_profiles` 设为例如 `{research: [local_a], reviewer: [local_b, local_a]}`，名称须换成真实配置。未配置的角色沿用父模型；候选全部不可用时不回退到其他模型。跨配置路由首版只支持双方均为本机回环地址的受批准配置。默认 token 预留包含估算，**不是硬限额**。详见[第四阶段验收与限制](docs/agent_collaboration_phase4_validation.md)。
 
 ### 继续之前的工作
 
@@ -206,7 +243,8 @@ agentlab -w . --session <会话ID>      # 打开指定会话，替换整个占�
 | 从文件或剪贴板添加图片 | `/image <路径>`、`/paste-image` |
 | 查看或清空待发送的图片 | `/attachments`、`/attachments clear` |
 | 清理当前会话的历史图片，保留文字 | `/attachments clear-session` |
-| 查看用量与剩余上下文 | `/usage`、`/context` |
+| 查看会话用量、额度和剩余上下文 | `/usage`、`/usage limits`、`/context` |
+| 按模型汇总工作区用量 | `/usage today`、`/usage week`、`/usage all` |
 | 查看终端输出压缩状态 | `/rtk` |
 | 手动压缩较早的对话 | `/context compact` |
 | 关闭或开启自动压缩 | `/context disable-auto-compact`、`/context enable-auto-compact` |
@@ -216,6 +254,18 @@ agentlab -w . --session <会话ID>      # 打开指定会话，替换整个占�
 | 清空当前会话的消息和任务 | `/reset` |
 | 查看已安装的版本 | `/version` |
 | 退出 | `exit`、`quit` 或 Ctrl-D |
+
+## 模型用量与额度
+
+在对话中输入 `/usage`，查看本会话的输入、输出、缓存命中率和服务商回报的额度。下方明细按模型、用途、首次调用和重试拆分。多 Agent 任务还会按主 Agent 和子 Agent 角色展示用量，旧记录缺少角色时单独列出。每次尝试计一次请求，重试、失败、限流和压缩可能重叠。
+
+- `/usage today` 和 `/usage week` 分别从本机当天零点、周一零点开始统计。`/usage all` 包含当前工作区仍保存的全部会话，包括已归档会话。
+- `/usage limits` 查看近 7 天各配置和请求模型最近一次回报的请求数、Token 限额、订阅窗口、点数及最近限流时间。多个模型可能共享同一额度，切换账号后仍可能看到原账号的历史记录。
+- 以上四个子命令可加 `--global`，例如 `/usage week --global`，汇总同一本地数据库中的全部工作区。
+
+**统计范围**　只统计本地保存的模型请求。汇总输入包含缓存读写，输出已含服务商计入的推理 Token。缓存命中率按可计算的缓存读取量除以对应输入总量。缺少数据会显示“未知”或“部分”，费用不会根据 Token 猜测。
+
+**额度提示**　AgentLab 从已有请求的响应头或 Codex 流事件中读取额度，不单独轮询。剩余比例不高于 10%、余量为零或触发限流时会提示。超过 15 分钟的记录标为历史快照，过了重置时间则等待下次回报。限流后的建议等待时间和额度重置时间各自显示，不改变重试策略。
 
 ## 常见问题
 

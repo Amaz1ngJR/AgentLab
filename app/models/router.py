@@ -25,6 +25,9 @@ from app.models.protocol import (
 )
 
 
+from app.agent.tree_meter import check_send, metered, sending
+
+
 class ModelRouter:
     """统一的模型调用入口，内部持有具体 adapter。
 
@@ -102,6 +105,7 @@ class ModelRouter:
         ordered_tools = sorted(tools, key=lambda tool: tool["name"]) if tools else tools
         return rebuild(candidate, original, system=system, tools=ordered_tools)
 
+    @metered
     def compact_native_history(self, messages, *, system, cancel=None, timeout=None):
         from app.models.chatgpt_compaction import NativeCompactionError, compact_responses
 
@@ -332,13 +336,14 @@ class ModelRouter:
         if self.provider == "openai_chatgpt":
             request["chatgpt_account"] = getattr(cfg, "chatgpt_account", "default")
         def invoke_adapter():
+            check_send()
             try:
                 return self._adapter.create_message(messages, **adapter_kwargs)
             except Exception as exc:
                 # Only an explicit unsupported-parameter response permits removing the opt-in key.
                 # Never hide authentication, rate-limit, transport, or unrelated validation errors.
                 detail = str(exc).lower()
-                if ("prompt_cache_key" not in adapter_kwargs
+                if (sending() or "prompt_cache_key" not in adapter_kwargs
                         or getattr(exc, "status_code", None) != 400
                         or "prompt_cache_key" not in detail
                         or not any(word in detail for word in ("unsupported", "unknown parameter", "unrecognized"))):
@@ -356,9 +361,9 @@ class ModelRouter:
                 discard_partial=discard_partial,
                 sleep=self._retry_sleep,
                 # Only local inference can keep retrying through an unattended run.
-                max_retries=(None if retry_until_cancelled and self.configured_provider == "ollama"
+                max_retries=(0 if sending() else None if retry_until_cancelled and self.configured_provider == "ollama"
                              else self._stream_max_retries),
-                switch_transport=self._switch_transport,
+                switch_transport=None if sending() else self._switch_transport,
             )
         calls = getattr(response, "tool_calls", None)
         if tools and isinstance(calls, list) and calls:
@@ -408,6 +413,7 @@ _PROVIDERS = {
 }
 
 
+@metered
 def call_create_message(
     target: Any,
     messages: list[dict],
@@ -472,7 +478,12 @@ def call_create_message(
 
     def invoke() -> None:
         try:
-            mailbox.put(("result", method(snapshot, **kwargs)))
+            check_send()
+            response = method(snapshot, **kwargs)
+            if cancel.cancelled and sending():
+                tree, sid, rid = sending()
+                tree.complete(sid, rid, getattr(response, "usage", None), getattr(target, "provider", None))
+            mailbox.put(("result", response))
         except BaseException as exc:
             mailbox.put(("error", exc))
 
@@ -485,6 +496,10 @@ def call_create_message(
         try:
             kind, value = mailbox.get(timeout=0.02)
         except queue.Empty:
+            if sending():
+                tree, sid, _ = sending()
+                if sid == "root" and threading.get_ident() == tree.thread:
+                    tree.owner.pump(event_limit=64)
             if on_wait is not None:
                 on_wait()
             continue

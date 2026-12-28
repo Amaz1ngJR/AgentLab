@@ -150,8 +150,9 @@ class SessionRouter:
         bind_reasoning_recovery(getattr(session, "llm", None))
         def checkpoint(records, **options):
             self._persist_compaction_sources(session, session_id)
+            candidate = options.pop("candidate", None)
             return self._storage.save_delegation_checkpoint(
-                session_id, messages=session.messages, tasks=session.task_store.snapshot(),
+                session_id, messages=session.messages, tasks=(candidate or session.task_store).snapshot(),
                 records=records, model_route=_model_route(session), **options,
             )
 

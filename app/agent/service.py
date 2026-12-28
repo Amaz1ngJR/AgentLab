@@ -473,6 +473,13 @@ class RuntimeService:
         thread_id = self.current_id
         return summarize_usage(self.storage(), thread_id) if thread_id else []
 
+    def usage_report(self, period="session", *, all_workspaces=False):
+        from app.agent.usage import usage_report
+
+        workspace = (self.thread_record() or {}).get("workspace")
+        return usage_report(self.storage(), period, thread_id=self.current_id,
+                            workspace=workspace, all_workspaces=all_workspaces)
+
     def observe_current_model_requests(self):
         """Persist maintenance requests made outside a chat turn."""
         thread_id = self.current_id

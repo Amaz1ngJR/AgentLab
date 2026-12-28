@@ -1115,6 +1115,10 @@ class AgentSession:
         unsafe_resume = self.collaboration_unsafe or (not durable and any(
                 r.get("durable_messages") and r.get("execution_status") == "interrupted"
                 for r in self.child_records))
+        tree_origin = max((item for item in self.collaboration_history if item.get("tree")),
+                          key=lambda item: item["started"], default=None)
+        if tree_origin and tree_origin["incomplete"] and not (durable and config.tree_budget.enabled):
+            unsafe_resume = True
         if followup and unsafe_resume:
             self.last_run_status = "blocked"
             self.last_run_error = "协作记录不可安全续接。请核对历史、工作区和持久化配置。"
@@ -1276,6 +1280,8 @@ class AgentSession:
         from app.agent.agent_manager import AgentManager, DelegationRegistry
         from app.agent.delegation_policy import delegation_allowed
         cancel = cancel or CancelToken()
+        if terminal_execution.acceptance.read_only:
+            cancel.restrict_to_read_only()
         retiring = []
         for previous in self._retiring_managers:
             before = dict(previous.usage)
@@ -1301,6 +1307,19 @@ class AgentSession:
             latest_records = [record for record in self.child_records
                               if record.get("parent_run_id") == latest_run
                               and record.get("parent_workspace") == str(workspace_root().resolve())]
+        plan_checkpoint = None
+        if resume and tree_origin and tree_origin["incomplete"] and not latest_records:
+            plan_checkpoint = dict(parent_run_id=tree_origin["root_run_id"], parent_started_at=tree_origin["started"],
+                                   budget=tree_origin["budget"], delegation_allowed=True)
+        if resume and mode is ExecutionMode.TASK and recovery is None:
+            anchors = [t.execution["plan_checkpoint"] for t in self.task_store.turn_tasks()
+                       if "plan_checkpoint" in t.execution]
+            plan_checkpoint = max(anchors, key=lambda a: a["parent_started_at"], default=plan_checkpoint)
+            if plan_checkpoint and latest_records:
+                if latest_records[-1].get("parent_started_at", 0) > plan_checkpoint["parent_started_at"]:
+                    plan_checkpoint = None
+                elif latest_records[-1]["parent_run_id"] != plan_checkpoint["parent_run_id"]:
+                    latest_records = []
         if not resume:
             # A terminal read-only attempt has no write artifact to recover.
             # Keep it in the checkpoint for explicit resume and audit.
@@ -1339,7 +1358,8 @@ class AgentSession:
             self.last_run_status = "blocked"
             self.last_run_error = "原协作运行不可安全恢复，请先核对持久化记录与未验证改动。"
             return self.last_run_error
-        if restore_delivery and latest_records and latest_records[-1].get("delegation_allowed"):
+        origin = latest_records[-1] if latest_records else plan_checkpoint
+        if restore_delivery and origin and origin.get("delegation_allowed"):
             # Resume continues an already authorized run, not a fresh implicit delegation.
             # delegation_allowed still gives off and a new user veto precedence.
             resume_workflow = "使用子 agent 继续已授权任务"
@@ -1347,8 +1367,8 @@ class AgentSession:
             delegation_policy, user_input,
             workflow=getattr(self, "_delegation_workflow", "") + resume_workflow,
         )
-        if resume and self._delegation_allowed and latest_records:
-            budget = latest_records[-1].get("budget", {})
+        if resume and self._delegation_allowed and origin:
+            budget = origin.get("budget", {})
             if AgentManager.checkpoint_seconds_left(budget) <= 0:
                 self._pending_terminal_sessions = terminal_execution.untracked | terminal_execution.running
                 self.last_goal = ""
@@ -1397,6 +1417,7 @@ class AgentSession:
             tool_calls=self.auto_max_tool_calls if self._auto_execute_enabled else self.max_tool_calls,
             timeout=self.auto_timeout_seconds if self._auto_execute_enabled else self.timeout_seconds,
             on_event=self._emit_run_event, checkpoint=checkpoint, open_collaboration=self.open_collaboration,
+            plan_store=self.task_store if mode is ExecutionMode.TASK else None,
             history=self.messages,
         )
         if manager.collaboration and not self._commit_message_only:
@@ -1414,7 +1435,8 @@ class AgentSession:
         answer = ""
         try:
             if restore_delivery and self._delegation_allowed:
-                manager.restore_results(latest_records, messages=self.messages, restore_budget=resume)
+                manager.restore_results(latest_records, messages=self.messages, restore_budget=resume,
+                                        plan_checkpoint=plan_checkpoint)
             if self._auto_execute_enabled:
                 manager.enable_long_run(self.auto_max_steps, self.auto_max_tool_calls, self.auto_timeout_seconds)
             if (isinstance(self.llm, ModelRouter) and self.llm.capability("tools").supported is False
@@ -1426,12 +1448,16 @@ class AgentSession:
             if recovery is not None:
                 self.task_store.restore(recovery_plan)
                 self.task_store.begin_turn(show_inherited=True)
-            if mode is ExecutionMode.DIRECT:
-                answer = self._chat_legacy(user_input, images=images, cancel=cancel,
-                                           terminal_execution=terminal_execution,
-                                           recovery=recovery)
-            else:
-                answer = self._chat_orchestrated(user_input, images=images, cancel=cancel, resume=resume)
+            from app.agent.tree_meter import meter_scope
+            if manager.tree:
+                manager.start_collaboration()
+            with meter_scope(manager.tree):
+                if mode is ExecutionMode.DIRECT:
+                    answer = self._chat_legacy(user_input, images=images, cancel=cancel,
+                                               terminal_execution=terminal_execution,
+                                               recovery=recovery)
+                else:
+                    answer = self._chat_orchestrated(user_input, images=images, cancel=cancel, resume=resume)
             manager.pump()
             if manager.budget_error:
                 return report_budget()
@@ -1496,6 +1522,8 @@ class AgentSession:
             return answer
         finally:
             try:
+                if manager.tree:
+                    manager.tree.outcome = self.last_run_status
                 manager.finish()
                 if any(not child.done.is_set() for child in manager.children.values()):
                     self._retiring_managers.append(manager)
@@ -1508,6 +1536,8 @@ class AgentSession:
                 if self._orch is not None:
                     self._orch._tools = source
                     self._orch._executor._tools = source
+                if cancel.read_only:
+                    terminal_execution.acceptance.restrict_to_read_only()
                 self._checkpoint_task(answer=answer or "")
 
     def _chat_orchestrated(

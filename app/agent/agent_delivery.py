@@ -54,7 +54,7 @@ def scope_state(workspace: Path, scopes: tuple[str, ...]) -> dict[str, str]:
 
 
 def _integrate_shared(result, *, workspace, tools, approval, checks, cancel, file_scope,
-                      adopt_current, check_timeout_seconds):
+                      adopt_current, check_timeout_seconds, commit_guard):
     """Shared writes already exist: verify their frozen state, never replay a patch."""
     from app.config.loader import use_workspace_root
     original = result.metrics.get("shared_artifact")
@@ -102,7 +102,9 @@ def _integrate_shared(result, *, workspace, tools, approval, checks, cancel, fil
         _approve_delivery(approval, review, "integrate_agent", args, cancel, phase="integration")
         if scope_state(workspace, file_scope) != expected:
             raise ToolExecutionError("approved shared workspace artifact changed; revalidation required")
-    result.delivery_status = status
+    with commit_guard():
+        cancel.raise_if_cancelled()
+        result.delivery_status = status
     return {"status": status, "workspace_mode": "shared", "artifact_sha256": artifact_sha,
             "changed_files": result.changed_files,
             "verification": evidence, **({"file_scope": list(file_scope),
@@ -165,7 +167,7 @@ def _check_parent_paths(manager: WorktreeManager, result, changed: list[str]) ->
         raise ToolExecutionError("parent workspace drifted: child paths already exist; review required")
 
 
-def integrate_result(result, *, workspace: Path, tools, approval, checks: list[str], cancel: CancelToken,
+def integrate_result(result, *, workspace: Path, tools, approval, checks: list[str], cancel: CancelToken, commit_guard,
                      file_scope: tuple[str, ...] = (), adopt_current: bool = False,
                      check_timeout_seconds: int = 60):
     """Verify exact patch, approve exact artifact, revalidate baseline, then apply once."""
@@ -185,7 +187,7 @@ def integrate_result(result, *, workspace: Path, tools, approval, checks: list[s
             raise ToolExecutionError("only successful write results may be integrated")
         return _integrate_shared(result, workspace=workspace, tools=tools, approval=approval,
                                  checks=checks, cancel=cancel, file_scope=file_scope, adopt_current=adopt_current,
-                                 check_timeout_seconds=check_timeout_seconds)
+                                 check_timeout_seconds=check_timeout_seconds, commit_guard=commit_guard)
     manager = WorktreeManager(workspace)
     review_baseline = manager.state_fingerprint()
     _check_parent_paths(manager, result, manager.changed_files(result.worktree))
@@ -235,9 +237,11 @@ def integrate_result(result, *, workspace: Path, tools, approval, checks: list[s
     subprocess.run(["git", "apply", "--check", "--binary", "-"], cwd=workspace,
                    input=patch, capture_output=True, check=True)
     # git apply is all-or-nothing for normal hunks (no --reject); never uses --unsafe-paths.
-    subprocess.run(["git", "apply", "--binary", "-"], cwd=workspace,
-                   input=patch, capture_output=True, check=True)
-    result.delivery_status = "integrated"
-    result.changed_files = changed
+    with commit_guard():
+        cancel.raise_if_cancelled()
+        subprocess.run(["git", "apply", "--binary", "-"], cwd=workspace,
+                       input=patch, capture_output=True, check=True)
+        result.delivery_status = "integrated"
+        result.changed_files = changed
     return {"status": "integrated", "patch_sha256": sha, "changed_files": changed,
             "verification": evidence}

@@ -29,6 +29,61 @@ from app.tools.builtin.files import (
 from app.tools.registry import ToolExecutionError, ToolRegistry
 
 
+def test_parent_veto_precedes_child_cancellation_callback(tmp_path, monkeypatch):
+    from app.agent.cancel import CancelToken, Cancelled
+    from app.config.loader import use_workspace_root
+
+    parent = CancelToken()
+    child = CancelToken(write_parent=(parent, parent.steering_revision))
+    registry = ToolRegistry()
+    registry.register(WRITE_FILE)
+    path = tmp_path / "a"
+    path.write_text("old")
+    sync = os.fsync
+
+    def steer(fd):
+        sync(fd)
+        assert parent.steer("不要使用 `子 Agent`")
+        parent.drain_steering()
+        assert not child.cancelled
+
+    monkeypatch.setattr(os, "fsync", steer)
+    with use_workspace_root(tmp_path), pytest.raises(Cancelled):
+        registry.execute("write_file", {"path": "a", "content": "new"},
+                         approved_action="write_file", cancel=child)
+    assert path.read_text() == "old"
+
+
+@pytest.mark.parametrize("tool,args", [
+    (WRITE_FILE, {"path": "a", "content": "new"}),
+    (EDIT_FILE, {"path": "a", "old_str": "old", "new_str": "new"}),
+])
+@pytest.mark.parametrize("update", ["停止执行", "不要修改文件"])
+def test_instruction_after_fsync_preserves_original(tmp_path, monkeypatch, tool, args, update):
+    from app.agent.cancel import CancelToken, Cancelled
+    from app.config.loader import use_workspace_root
+    token = CancelToken()
+    registry = ToolRegistry()
+    registry.register(tool)
+    path = tmp_path / "a"
+    path.write_text("old")
+    sync = os.fsync
+
+    def steer(fd):
+        sync(fd)
+        assert token.steer(update)
+
+    monkeypatch.setattr(os, "fsync", steer)
+    with use_workspace_root(tmp_path):
+        if update == "停止执行":
+            with pytest.raises(Cancelled):
+                registry.execute(tool.name, args, approved_action=tool.name, cancel=token)
+        else:
+            assert registry.execute(tool.name, args, approved_action=tool.name, cancel=token)[1]
+    assert token.has_steering
+    assert path.read_text() == "old" and list(tmp_path.iterdir()) == [path]
+
+
 # ── 1. 换行符保留 ────────────────────────────────────────────────────────────
 
 def test_edit_file_preserves_crlf(monkeypatch, tmp_path):

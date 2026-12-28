@@ -66,25 +66,35 @@ class CollaborationJournal:
     def record(self, q, kind, **payload):
         self.append(q.question_id, q.child_run_id, kind, payload)
 
-    def append(self, mid, sid, kind, payload):
+    def append(self, mid, sid, kind, payload, *, candidate=None, event_id=None):
         event = dict(root_run_id=self.root, epoch=self.epoch, message_id=mid,
-                     event_id=f"{mid}:{kind}", attempt_id=sid, kind=kind,
-                     task_id=self.manager.collaboration.tasks[sid][0],
+                     event_id=event_id or f"{mid}:{kind}", attempt_id=sid, kind=kind,
+                     task_id=self.manager.collaboration.tasks.get(sid, (None,))[0],
                      payload={"schema_version": 1, **payload})
-        self.commit(event)
+        self.commit(event, candidate)
         self.last[mid] = kind, self.seq
+        return self.seq
 
-    def commit(self, event=None):
+    def commit(self, event=None, candidate=None, *, tree_entry=None):
         if get_ident() != self.thread or self.failed or not self.lease.is_locked:
             raise JournalError(f"协作写入已停止，最后提交 seq={self.seq}")
         try:
             records = self.manager.records()
+            if not records and candidate is None and self.manager.group and self.manager.group.plan:
+                store = self.manager.group.plan.store
+                for task in store.turn_tasks():
+                    checkpoint = store.get(task.id).execution.get("plan_checkpoint")
+                    if checkpoint and checkpoint["parent_run_id"] == self.root:
+                        checkpoint["budget"] = self.manager.budget_snapshot()
             for retry in range(3):
                 try:
+                    options = {"candidate": candidate} if candidate is not None else {}
+                    if tree_entry is not None:
+                        options["tree_entry"] = tree_entry
                     if event is None:
-                        self.checkpoint(records)
+                        self.checkpoint(records, **options)
                         return
-                    seq = self.checkpoint(records, collaboration_event=event)
+                    seq = self.checkpoint(records, collaboration_event=event, **options)
                     break
                 except sqlite3.OperationalError:
                     if retry == 2:
@@ -107,6 +117,17 @@ LABELS = {
     "reply.invalidated": "答复已失效",
     "blocked": "已阻塞",
     "attempt.resumed": "已创建新尝试",
+    "peer.accepted": "同级消息已中断，未确认接收",
+    "peer.consumed": "同级消息已接收",
+    "peer.undeliverable": "同级消息无法送达",
+    "finding.published": "发现已记录，使用前须重新核对",
+    "finding.invalidated": "发现已失效",
+    "finding.withdrawn": "发现已撤回",
+    "plan.proposed": "计划提案待审核",
+    "plan.patched": "计划补丁已提交",
+    "plan.revised": "编排计划已更新",
+    "plan.rejected": "计划补丁已拒绝",
+    "plan.superseded": "计划提案已失效",
 }
 
 
@@ -119,24 +140,57 @@ def recover_collaboration(store, session_id, records, workspace):
         root = head["root_run_id"]
         cursor, latest = 0, {}
         try:
+            if hasattr(store, "load_run_tree"):
+                saved = store.load_run_tree(session_id, root)
+                if saved:
+                    from app.agent.budget_ledger import BudgetLedger
+                    revision, state = saved
+                    if state["workspace"] != str(workspace) or state["plan_revision"] != head["plan_revision"]:
+                        raise ValueError("tree version mismatch")
+                    ledger = BudgetLedger.restore(state["ledger"])
+                    for rid in state["inflight"]:
+                        ledger.freeze(rid, "interrupted")
+                    pending = [n for n in state["nodes"].values() if n["state"] in
+                               {"running", "queued", "waiting_children", "cancelling", "unresolved"}]
+                    summaries.append(dict(root_run_id=root, seq=revision, tree=True,
+                        incomplete=bool(pending or state["inflight"] or state["unknown"]),
+                        started=state["started"], budget=state["clock"],
+                        label=f"运行树 · {len(state['nodes'])-1} 个节点 · 待复核 {len(pending)} · "
+                              f"已用 {ledger.used['tokens']} tokens，冻结 {ledger.frozen['tokens']} tokens"))
+                    if ledger.paused:
+                        unsafe = True
+                elif any(r.get("tree_node") and r.get("parent_run_id") == root for r in records):
+                    raise ValueError("missing run tree")
             while cursor < head["last_seq"]:
                 page = store.load_collaboration_events(session_id, root, after_seq=cursor)
                 if not page:
                     raise ValueError("missing events")
                 for event in page:
                     sid, mid = event["attempt_id"], event["message_id"]
-                    child = children[sid]
+                    group = event["kind"].startswith(("peer.", "finding.", "plan."))
+                    child = ({"parent_run_id": root, "parent_workspace": store.get_session(session_id)["workspace"]}
+                             if group and sid == "parent" else children[sid])
                     prior = latest.get(mid, {})
                     if (event["seq"] != cursor + 1 or event["seq"] > head["last_seq"]
                             or event["payload"]["schema_version"] != 1 or event["kind"] not in LABELS
                             or child["parent_run_id"] != root or child["parent_workspace"] != str(workspace)
-                            or prior.get("attempt_id", sid) != sid
+                            or (not group and prior.get("attempt_id", sid) != sid)
                             or not 0 < event["epoch"] <= head["epoch"]):
                         raise ValueError("unverified event")
                     cursor += 1
                     seen.add(sid)
                     item = latest.setdefault(mid, dict(root_run_id=root, attempt_id=sid, message_id=mid))
                     item.update(seq=cursor, kind=event["kind"], label=LABELS[event["kind"]])
+                    if group:
+                        payload = event["payload"]
+                        if event["kind"].startswith("plan."):
+                            item["label"] += display(f" · {payload.get('reason', '')} · {payload.get('affected', [])}")
+                            if event["kind"] in {"plan.patched", "plan.rejected"}:
+                                latest.pop(payload.get("proposal_id"), None)
+                        elif event["kind"] == "peer.accepted":
+                            item["status"] = "interrupted"
+                        else:
+                            item.pop("status", None)
                     if event["kind"] == "reply.consumed" and child.get("status") == "interrupted":
                         item["label"] += "，无完成证明，请复核交付"
                     for key in ("question", "answer", "previous_attempt_id"):
@@ -148,7 +202,7 @@ def recover_collaboration(store, session_id, records, workspace):
                         item["workspace"] = child.get("workspace")
             if store.load_collaboration_events(session_id, root, after_seq=cursor, limit=1):
                 raise ValueError("unexpected events beyond run head")
-        except (KeyError, TypeError, ValueError, AttributeError):
+        except (KeyError, TypeError, ValueError, AttributeError, IndexError, AssertionError):
             unsafe = True
             summaries.append(dict(root_run_id=root, seq=cursor, label="协作记录异常，仅展示已验证部分，禁止续接"))
         summaries.extend(sorted(latest.values(), key=lambda item: item["seq"]))

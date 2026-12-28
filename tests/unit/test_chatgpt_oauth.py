@@ -1386,6 +1386,23 @@ def test_stream_failure_keeps_request_diagnostics(adapter, monkeypatch):
     assert not exc.value.retryable
 
 
+def test_codex_usage_events_are_audited_without_changing_output(adapter, monkeypatch):
+    from app.models.request_audit import observe_model_requests
+
+    set_events(adapter, monkeypatch, [
+        NS(type="codex.rate_limits", rate_limits={"primary": {"used_percent": 95, "window_minutes": 300}},
+           credits=NS(balance="1.50", unlimited=False)),
+        NS(type="response.output_text.delta", output_index=0, delta="Hello"),
+        complete([]),
+    ])
+    events = []
+    with observe_model_requests(lambda kind, data: events.append(data)):
+        assert adapter.create_message([]).text == "Hello"
+    assert events[-1]["profile_name"] == "codex"
+    assert events[-1]["rate_limits"]["primary"]["used_percent"] == 95
+    assert events[-1]["rate_limits"]["credits"]["remaining"] == 1.5
+
+
 def test_http_rate_limit_preserves_retry_after(adapter, monkeypatch):
     import openai
     import openai._base_client as base

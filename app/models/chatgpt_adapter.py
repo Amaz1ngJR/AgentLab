@@ -17,6 +17,7 @@ from app.models.protocol import ModelResponse, ToolCall
 from app.models.provider_retry import _retry_after, _status_code, classify_provider_error
 from app.models.cache_usage import cache_usage
 from app.models.codex_turn import TURN_STATE_HEADER, current_codex_turn
+from app.models.rate_limits import observe_limits
 from app.models.request_audit import (
     ResponsesRequestPrefix, emit_request_event, request_usage_fields, start_request,
 )
@@ -187,6 +188,7 @@ class ChatGPTAdapter:
         return {TURN_STATE_HEADER: token} if token else {}
 
     def _accept_turn_headers(self, headers, audit):
+        observe_limits(audit, headers=headers)
         turn = current_codex_turn()
         if turn is None:
             return False
@@ -249,6 +251,7 @@ class ChatGPTAdapter:
                         client, min(10, self._cfg.timeout_seconds), extra_headers=routing_headers,
                     )
                 except Exception as exc:
+                    observe_limits(audit, error=exc)
                     if cancel is not None:
                         cancel.raise_if_cancelled()
                     status = _status_code(exc)
@@ -497,6 +500,7 @@ class ChatGPTAdapter:
             cancel.raise_if_cancelled()
         audit = start_request()
         if audit is not None:
+            audit.setdefault("profile_name", self._cfg.profile_name)
             client_request_id = f"agentlab-{audit['call_id']}-{audit['attempt']}"
             audit.update(client_request_id=client_request_id, **self._request_prefix.describe(params))
             params["extra_headers"] = {"X-Client-Request-Id": client_request_id}
@@ -511,6 +515,9 @@ class ChatGPTAdapter:
                         if cancel:
                             cancel.raise_if_cancelled()
                         kind = event.type
+                        if kind == "codex.rate_limits":
+                            observe_limits(audit, event=event)
+                            continue
                         if kind == "response.metadata" and self._accept_turn_headers(getattr(event, "headers", None), audit):
                             if transport == "websocket":
                                 self._websocket_scoped_turn = current_codex_turn()[0]
@@ -567,6 +574,7 @@ class ChatGPTAdapter:
             else:
                 error_code = "stream_not_completed"
         except APIStatusError as exc:
+            observe_limits(audit, error=exc)
             if audit is not None:
                 audit["request_submitted"] = True
             request_id = exc.request_id or request_id
@@ -590,6 +598,7 @@ class ChatGPTAdapter:
                                param=param,
                                retry_after=_retry_after(exc), retryable=recovered) from None
         except Exception as exc:
+            observe_limits(audit, error=exc)
             error_code = getattr(exc, "code", None) or type(exc).__name__
             http_status = http_status or _status_code(exc)
             # Closing an in-flight stream can manifest as an SDK/transport error.

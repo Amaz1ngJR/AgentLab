@@ -10,6 +10,8 @@ from time import monotonic
 from urllib.parse import urlsplit
 from uuid import uuid4
 
+from app.models.rate_limits import observe_limits
+
 
 @dataclass
 class RequestGroup:
@@ -22,6 +24,7 @@ _observer = ContextVar("model_request_observer", default=None)
 _group: ContextVar[RequestGroup | None] = ContextVar("model_request_group", default=None)
 _attempt: ContextVar[dict | None] = ContextVar("model_request_attempt", default=None)
 _purpose: ContextVar[str | None] = ContextVar("model_request_purpose", default=None)
+_agent_role: ContextVar[str] = ContextVar("model_request_agent_role", default="main")
 
 
 @contextmanager
@@ -42,9 +45,10 @@ def model_request_purpose(purpose):
         _purpose.reset(token)
 
 
-def copy_request_observer() -> Context:
+def copy_request_observer(*, agent_role: str = "main") -> Context:
     context = Context()
     context.run(_observer.set, _observer.get())
+    context.run(_agent_role.set, agent_role)
     return context
 
 
@@ -86,7 +90,7 @@ def start_request():
     routed_group = _group.get()
     group = routed_group or RequestGroup()
     group.attempts += 1
-    audit = {"call_id": group.call_id, "attempt": group.attempts}
+    audit = {"call_id": group.call_id, "attempt": group.attempts, "agent_role": _agent_role.get()}
     if routed_group is not None:
         audit["profile_name"] = group.profile_name
     if purpose := _purpose.get():
@@ -282,6 +286,7 @@ def audited_request(method):
             return response
         except Exception as error:
             from app.agent.cancel import Cancelled
+            observe_limits(audit, error=error)
             record_attempt(status="cancelled" if isinstance(error, Cancelled) else "failed",
                            request_id=getattr(error, "request_id", None),
                            http_status=getattr(error, "status_code", None),
@@ -325,5 +330,6 @@ def record_stream(stream):
     raw = getattr(stream, "_raw_stream", None)
     response = getattr(stream, "response", None) or getattr(raw, "response", None)
     headers = getattr(response, "headers", None) or {}
+    observe_limits(_attempt.get(), headers=headers)
     record_attempt(request_id=getattr(stream, "request_id", None) or headers.get("x-request-id"),
                    http_status=getattr(response, "status_code", None))

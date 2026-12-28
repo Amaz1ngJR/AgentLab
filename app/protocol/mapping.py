@@ -52,6 +52,8 @@ _RUN_KIND = {
     "worktree_prepared": ("workspace", "completed"),
     "plan_fallback": ("plan", "failed"),
     "subagent_progress_report": ("subagent.progress", "completed"),
+    "collaboration_update": ("subagent.collaboration", "completed"),
+    "tree_update": ("subagent.tree", "completed"),
     "subagent_question": ("subagent.question", "waiting"),
     "subagent_question_resolved": ("subagent.question", "completed"),
     "subagent_started": ("subagent", "started"),

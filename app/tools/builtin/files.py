@@ -26,13 +26,14 @@ import stat
 import uuid
 import threading
 from collections import OrderedDict
+from contextlib import contextmanager, nullcontext
 from pathlib import Path
 
 from app.config.loader import workspace_root
 from app.agent.context_budget import estimate_tokens
 from app.agent.recovery_git import check_recovery_file_change
 from app.tools.output_budget import TOOL_OUTPUT_MAX_CHARS, TOOL_OUTPUT_MAX_TOKENS, TOOL_PAGE_MAX_TOKENS, fit_prefix
-from app.tools.registry import Tool, ToolExecutionError, is_approval_granted
+from app.tools.registry import Tool, ToolExecutionError, current_cancel_token, is_approval_granted
 
 # ── 读取上限 ──────────────────────────────────────────────────────────────────
 # 同时限制字符和估算 token，为行号、路径和续读提示留空间。
@@ -148,7 +149,21 @@ def _create_temp_sibling(directory: Path, name: str, mode: int = 0o666) -> tuple
     raise OSError(f"could not create a temporary file next to {name}")
 
 
-def atomic_write_text(path: Path, text: str, *, permissions: int | None = None) -> None:
+@contextmanager
+def file_write_guard():
+    """Serialize only the final filesystem mutation with incoming instructions."""
+    cancel = current_cancel_token()
+    if cancel is None:
+        yield
+        return
+    with cancel.write_guard():
+        if cancel.read_only or cancel.has_steering:
+            raise ToolExecutionError("用户指令已更新或仅允许只读操作，未执行写入")
+        yield
+
+
+def atomic_write_text(path: Path, text: str, *, permissions: int | None = None,
+                      cancellable: bool = False) -> None:
     """原子写入:同目录临时文件 → fsync → os.replace。
 
     直接 write_text 写到一半崩溃会留下截断的半成品文件;os.replace 在同一文件
@@ -173,7 +188,9 @@ def atomic_write_text(path: Path, text: str, *, permissions: int | None = None) 
             fh.flush()
             os.fsync(fh.fileno())
         with check_recovery_file_change(path, tmp):
-            os.replace(tmp, path)
+            # Rollback and internal output archives must not inherit a cancelled tool.
+            with file_write_guard() if cancellable else nullcontext():
+                os.replace(tmp, path)
     except BaseException:
         try:
             tmp.unlink()
@@ -362,7 +379,7 @@ def _write_file(args: dict) -> str:
         raise ToolExecutionError(f"refused: {exc}") from exc
     content = args.get("content", "")
     # 原子写 + newline="":内容原样落盘,不会把模型给的 \r\n 改写成 \n。
-    atomic_write_text(path, content)
+    atomic_write_text(path, content, cancellable=True)
     return f"wrote {len(content)} chars to {path}"
 
 
@@ -426,7 +443,7 @@ def _edit_file(args: dict) -> str:
 
     if updated == text:
         return "no change: old_str 与 new_str 相同,文件未改动。"
-    atomic_write_text(path, updated)
+    atomic_write_text(path, updated, cancellable=True)
     delta = len(updated) - len(text)
     sign = "+" if delta >= 0 else ""
     note = "（按文件 CRLF 换行匹配）" if converted else ""

@@ -59,7 +59,7 @@ class Replanner:
         self._allow_retries = allow_retries
         self._retry_seq = 0  # 追加补救任务的自增计数,保证 id 唯一
 
-    def apply(self, task: Task, outcome: TaskOutcome) -> PlanPatch:
+    def apply(self, task: Task, outcome: TaskOutcome, *, edits=None) -> PlanPatch:
         """根据 outcome 回写 task 状态,必要时追加任务。返回 PlanPatch。"""
         if outcome.status == COMPLETED:
             self._store.update_status(
@@ -93,9 +93,9 @@ class Replanner:
             note=f"failed: {outcome.error}",
         )
 
-        return self._retry_task(task, outcome)
+        return self._retry_task(task, outcome, edits=edits)
 
-    def _retry_task(self, task: Task, outcome: TaskOutcome) -> PlanPatch:
+    def _retry_task(self, task: Task, outcome: TaskOutcome, *, edits=None) -> PlanPatch:
         """仅为原始任务追加一次补救任务，避免反复复查造成预算耗尽。"""
         # 子运行的剩余预算和隔离产物未确认前，不自动派发新的尝试。
         # 尤其不能把子任务失败转换为权限更宽的主执行器任务。
@@ -116,6 +116,9 @@ class Replanner:
             execution=copy.deepcopy(task.execution),
             retry_of=task.id,
         )
-        self._store.add(retry)
+        if edits:
+            edits.revise(lambda store: store.add(retry), "新增补救任务", [retry.id])
+        else:
+            self._store.add(retry)
         return PlanPatch(task_id=task.id, new_status=FAILED, added=[retry.id],
                          note=f"失败,追加补救任务 {retry.id}")
