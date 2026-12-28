@@ -3,8 +3,8 @@ from __future__ import annotations
 
 import hashlib
 import json
-import re
 
+from app.agent.turn_request import TurnRequest, instruction_text
 from app.config.loader import workspace_root
 from app.util.redact import redact, redact_value
 
@@ -23,19 +23,38 @@ def _version(name):
         return None
 
 
-def begin(previous, request, continuing):
+def begin(previous, request, continuing, *, intent: TurnRequest | None = None):
     state = previous if continuing and previous else {
         "workspace": str(workspace_root().resolve()), "goal": redact(request[:1500]),
         "constraints": [], "files": {}, "checks": [], "steps": [], "observations": [],
         "ruled_out": [], "pending": [], "processes": {},
     }
-    for line in re.split(r"[。；\n]", request):
-        if re.search(r"禁止|不要|不得|必须|仅限|只读|只允许|\b(?:never|must|do not|only)\b", line, re.I):
-            constraint = redact(line.strip()[:250])
+    intent = intent or TurnRequest.parse(request)
+    for clause in intent.clauses:
+        if (clause.negative or clause.read_only or clause.has("禁止", "不要", "不得", "必须", "仅限", "只允许")
+                or clause.has_words("never", "must", "do not", "only")):
+            constraint = redact(clause.raw[:250])
             if constraint not in state["constraints"]:
                 state["constraints"].append(constraint)
     state["constraints"] = state["constraints"][-8:]
     return state
+
+
+def write_paths(name, args):
+    """Use the same parsed patch operations for acceptance and recovery."""
+    if name != "apply_patch":
+        path = args.get("path")
+        return [path] if isinstance(path, str) and path else []
+    from app.tools.builtin.patch import parse_patch
+    from app.tools.registry import ToolExecutionError
+    patch = args.get("patch")
+    if not isinstance(patch, str):
+        return []
+    try:
+        operations = parse_patch(patch)
+    except ToolExecutionError:
+        return []  # Rejected by the tool, never credit a partial header.
+    return [path for op in operations for path in (op.path, op.move) if path]
 
 
 def observe(state, event, exit_code=None):
@@ -43,8 +62,7 @@ def observe(state, event, exit_code=None):
         return
     name, args = event.tool_name, event.tool_input or {}
     if name in {"write_file", "edit_file", "apply_patch"} and not event.tool_error:
-        paths = (re.findall(r"^\*\*\* (?:Update File|Add File|Delete File|Move to): (.+)$",
-                            str(args.get("patch", "")), re.M) if name == "apply_patch" else [args.get("path")])
+        paths = write_paths(name, args)
         for path in paths:
             if isinstance(path, str) and (path in state["files"] or len(state["files"]) < 32):
                 state["files"][path] = _version(path)
@@ -73,10 +91,14 @@ def checkpoint(state, tasks, processes, answer=""):
                 state["steps"].append(step)
     state["steps"] = state["steps"][-8:]
     # Model conclusions are leads, not independently verified facts.
-    for line in answer.splitlines():
-        if re.search(r"排除|ruled out", line, re.I):
+    for line in instruction_text(answer).splitlines():
+        label, sep, detail = line.replace("：", ":", 1).partition(":")
+        if not sep or not detail.strip():
+            continue
+        label = label.strip().casefold()
+        if label in {"排除", "已排除", "ruled out"}:
             key = "ruled_out"
-        elif re.search(r"确认|根因|结论|已验证|confirmed|root cause", line, re.I):
+        elif label in {"确认", "已确认", "根因", "结论", "已验证", "confirmed", "root cause"}:
             key = "observations"
         else:
             continue

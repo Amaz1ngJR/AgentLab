@@ -2,9 +2,9 @@
 from __future__ import annotations
 
 import json
+import os
 import queue
 import threading
-import re
 import time
 import uuid
 from collections.abc import Callable
@@ -40,6 +40,13 @@ CHILD_DEFAULT_MAX_TOOL_CALLS = 32
 # single child finite while allowing a review to finish.
 CHILD_LONG_RUN_MAX_STEPS = 200
 CHILD_LONG_RUN_MAX_TOOL_CALLS = 400
+
+
+def _writer_scope(raw: str) -> bool:
+    path = Path(raw)
+    return (bool(path.parts) and not path.is_absolute() and path.as_posix() == raw
+            and all(part != ".." and part == part.strip()
+                    and all(c.isalnum() or c in "_. -" for c in part) for part in path.parts))
 
 
 def scope_covers(covering, covered) -> bool:
@@ -395,13 +402,16 @@ class AgentManager:
                 raise ToolExecutionError("only executor may write")
             if timeout_seconds <= 0 or output_limit <= 0:
                 raise ToolExecutionError("budget_exhausted: child deadline/output budget")
-            scopes = tuple(file_scope or ())
+            if file_scope is not None and (not isinstance(file_scope, (list, tuple))
+                                           or not all(isinstance(p, str) and p.strip() for p in file_scope)):
+                raise ToolExecutionError("file_scope must be an array of paths")
+            # Internally use repository-relative slash paths on both hosts.
+            scopes = tuple(p.replace("\\", "/") if os.name == "nt" else p for p in (file_scope or ()))
             if not scopes or any(".git" in {part.casefold() for part in Path(p).parts} for p in scopes):
                 if not read_only:
                     raise ToolExecutionError("writers require non-metadata file_scope")
             if not read_only:
-                if not scopes or any(not re.fullmatch(r"[\w./ -]+", p) or Path(p).is_absolute()
-                                     or ".." in Path(p).parts or p in {"", "."} for p in scopes):
+                if not scopes or not all(_writer_scope(p) for p in scopes):
                     raise ToolExecutionError("writers require explicit relative file_scope")
                 for existing in self.children.values():
                     if not existing.reserves_write_scope():
@@ -1066,9 +1076,10 @@ class AgentManager:
             child.superseded_by = spawned["child_run_id"]
             self._save()
             return spawned
-        if mode != "steer":
+        if mode not in ("steer", "read_only"):
             raise ToolExecutionError("unknown input mode")
-        if child.closed or child.done.is_set() or not child.token.steer(text):
+        if child.closed or child.done.is_set() or not child.token.steer_from_parent(
+                text, read_only=mode == "read_only"):
             raise ToolExecutionError("child is no longer accepting input")
         if self.tree:
             for leaf, node in self.tree.nodes.items():
@@ -1403,6 +1414,9 @@ class AgentManager:
         return delivered and (can_follow_up or not adoptions)
 
     def unresolved(self, scope: Callable[[str], bool] | None = None) -> list[str]:
+        return [f"{sid}: {status}/{delivery}" for sid, status, delivery in self.unresolved_records(scope)]
+
+    def unresolved_records(self, scope=None) -> list[tuple[str, str, str]]:
         """Keep historical failures immutable; only the latest continuation gates delivery."""
         unresolved = []
         for sid, child in self.children.items():
@@ -1422,7 +1436,7 @@ class AgentManager:
                 elif child.delivery_accepted():
                     continue
             snapshot = self.snapshot(sid)
-            unresolved.append(f"{sid}: {snapshot['status']}/{snapshot['delivery_status']}")
+            unresolved.append((sid, snapshot['status'], snapshot['delivery_status']))
         return unresolved
 
     def finish(self):
@@ -1505,7 +1519,7 @@ class AgentManager:
                          "max_steps": {"type": "integer", "minimum": 1},
                          "max_tool_calls": {"type": "integer", "minimum": 1}}, ["sid", "instruction"]), wrap(self.resume)),
             Tool("send_input", "向指定活动子任务排队 steer；不会消费父邮箱。",
-                 schema({"sid": string, "text": string, "mode": {"enum": ["steer", "interrupt"]}}, ["sid", "text"]), wrap(self.send_input)),
+                 schema({"sid": string, "text": string, "mode": {"enum": ["steer", "read_only", "interrupt"]}}, ["sid", "text"]), wrap(self.send_input)),
             Tool("integrate_agent", "验证写入子任务：共享模式确认已在父工作区的成果；worktree 模式审批并应用补丁。"
                  "共享写入失败或快照已变化时，父级先审查当前工作区，再用 adopt_current=true 和实际检查结清交付；"
                  "保存当前范围的验证证据和审批结果，保留原子任务执行状态。",

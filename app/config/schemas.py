@@ -5,6 +5,11 @@ from dataclasses import dataclass, field
 from typing import Any, Optional
 
 
+def valid_profile_name(name) -> bool:
+    return (isinstance(name, str) and 1 <= len(name) <= 128 and name.isascii()
+            and not name.startswith(".") and all(c.isalnum() or c in "_.-" for c in name))
+
+
 @dataclass
 class ModelProfile:
     """config/models.yaml 中一条 profile 记录（新格式）。"""
@@ -81,7 +86,6 @@ class CollaborationConfig:
 
     def __post_init__(self):
         import math
-        import re
         if isinstance(self.tree_budget, dict):
             try:
                 object.__setattr__(self, "tree_budget", TreeBudgetConfig(**self.tree_budget))
@@ -91,8 +95,7 @@ class CollaborationConfig:
             raise ValueError("tree_budget 和 role_profiles 必须为映射")
         for role, names in self.role_profiles.items():
             if (role not in {"research", "reviewer", "verifier", "executor"} or not isinstance(names, list)
-                    or not names or not all(isinstance(n, str) and re.fullmatch(r"[A-Za-z0-9_-][A-Za-z0-9_.-]{0,127}", n)
-                                            for n in names) or len(set(names)) != len(names)):
+                    or not names or not all(valid_profile_name(n) for n in names) or len(set(names)) != len(names)):
                 raise ValueError("role_profiles 角色或候选配置无效")
         for name, value in vars(self).items():
             if name in {"tree_budget", "role_profiles"}:

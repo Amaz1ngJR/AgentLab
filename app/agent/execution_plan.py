@@ -74,19 +74,25 @@ def _parse_spec(item: dict[str, Any], task_id: str, defaults: dict[str, Any]) ->
     dependencies = tuple(str(dep).strip() for dep in deps if str(dep).strip()) if isinstance(deps, list) else ()
     tools = raw.get("tools", [])
     requested_tools = tuple(str(tool).strip() for tool in tools if str(tool).strip()) if isinstance(tools, list) else ()
+    scope = raw.get("file_scope", [])
+    if not isinstance(scope, (list, tuple)) or not all(isinstance(p, str) and p.strip() for p in scope):
+        raise ValueError("file_scope 必须为路径数组")
+    read_only = raw.get("read_only", role != "executor")
+    if not isinstance(read_only, bool):
+        raise ValueError("read_only 必须为布尔值")
     return SubagentSpec(
         subagent_id=sid,
         instruction=instruction,
         role=role,
         dependencies=dependencies,
-        read_only=bool(raw.get("read_only", role != "executor")),
+        read_only=read_only,
         workspace_mode=_as_str(raw.get("workspace_mode")) or "shared",
         worktree_id=_as_str(raw.get("worktree_id")) or None,
         tools=requested_tools,
         max_steps=max(1, _int(raw.get("max_steps"), defaults.get("max_steps", 8))),
         max_tool_calls=max(1, _int(raw.get("max_tool_calls"), defaults.get("max_tool_calls", 30))),
         timeout_seconds=max(1, _int(raw.get("timeout_seconds"), defaults.get("timeout_seconds", 300))),
-        file_scope=tuple(str(path).strip() for path in (raw.get("file_scope") or []) if str(path).strip()),
+        file_scope=tuple(scope),
         retry_limit=max(0, _int(raw.get("retry_limit"), 0)),
         output_limit=max(1, _int(raw.get("output_limit"), 20_000)),
     )

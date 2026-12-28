@@ -2580,6 +2580,7 @@ _SLASH_COMMANDS = {
     "/usage": "会话用量、工作区统计与额度（today / week / all / limits）",
     "/goal": "定义 Loop Engineering 目标",
     "/loop": "启动/查看/停止 Loop",
+    "/readonly": "本轮只读，例如 /readonly 检查当前改动",
     "/model": "查看和切换模型配置",
     "/tools": "列出可用工具、MCP server 与 Skill",
 }
@@ -3564,6 +3565,10 @@ def _repl(router: RuntimeService) -> int:
             # /tools 命令:查看工具 / MCP / Skill 详情
             if line == "/tools" or line.startswith("/tools "):
                 print(_handle_tools_command(session, line))
+                continue
+
+            if line == "/readonly":
+                print("用法 /readonly <本轮只读任务>")
                 continue
 
             # /goal 和 /loop 命令通过 RuntimeService 显式入口处理。

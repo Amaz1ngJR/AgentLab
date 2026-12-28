@@ -109,6 +109,8 @@ class TaskOutcome:
     text: str = ""
     tool_calls_made: int = 0
     model_rounds: int = 0
+    block_reason: str = ""
+    blocked_children: tuple[str, ...] = ()
 
 
 @dataclass
@@ -614,10 +616,13 @@ class Executor:
                     continue
                 if delivery_pending() or (manager is not None and manager.pending_adoptions(adoption_scope)):
                     reason = "委派尚未交付：找不到关联的子任务结果"
+                    blocked_children = ()
                     if manager is not None and ("delivery_for" not in task.execution
                                                 or delivery_sid in manager.children):
                         reason = manager.delivery_blocker(self._tools.delivery_errors, adoption_scope)
+                        blocked_children = tuple(sid for sid, _, _ in manager.unresolved_records(adoption_scope))
                     return TaskOutcome(status=BLOCKED, text=reason, error=reason, model_rounds=model_rounds,
+                                       block_reason="delivery", blocked_children=blocked_children,
                                        tool_calls_made=tool_calls_made)
 
             if final_task and criteria and not resp.tool_calls and response_text and not (cancel and cancel.has_steering):
@@ -628,7 +633,9 @@ class Executor:
                     if correction:
                         messages.append(correction)
                         continue
-                    return TaskOutcome(status=BLOCKED, error=problem, text=f"[未完成] {problem}",
+                    return TaskOutcome(status=BLOCKED, error=problem,
+                                       block_reason="approval_denied" if terminal.denied else "acceptance",
+                                       text=f"[未完成] {problem}",
                                        model_rounds=model_rounds, tool_calls_made=tool_calls_made)
             messages.extend(resp.provider_payload)
             if response_text:
@@ -839,7 +846,7 @@ class Executor:
             if denied_any:
                 return TaskOutcome(
                     status=BLOCKED,
-                    error="用户拒绝了所需工具的执行",
+                    error="用户拒绝了所需工具的执行", block_reason="approval_denied",
                     evidence=last_text.strip(),
                     text=last_text.strip(),
                     tool_calls_made=tool_calls_made,

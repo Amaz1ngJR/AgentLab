@@ -2,38 +2,15 @@
 from __future__ import annotations
 
 import hashlib
-import re
-import shlex
 from dataclasses import dataclass, field
-from pathlib import Path
 
-from app.agent.delegation_policy import read_only_requested
-from app.agent.task_snapshot import _version
+from app.agent.turn_request import TestDirective, TurnRequest, clauses
+from app.agent.task_snapshot import _version, write_paths
+from app.agent.verification_command import parse_invocation
 
 
 def verification_command(command: str) -> bool:
-    """Reject echoed commands and compound commands whose final status can mask failure."""
-    if not command or re.search(r"[;&|`\n]|\$\(", command):
-        return False
-    try:
-        words = shlex.split(command)
-    except ValueError:
-        return False
-    if not words:
-        return False
-    if words[:2] in (["uv", "run"], ["poetry", "run"]):
-        words = words[2:]
-    if not words:
-        return False
-    exe = Path(words[0]).name.lower()
-    if set(words[1:]) & {"--version", "--help", "-h", "--collect-only", "--co"}:
-        return False
-    if re.fullmatch(r"python[\d.]*", exe) and words[1:2] == ["-m"]:
-        return words[2:3] in (["pytest"], ["unittest"])
-    if exe in {"pytest", "py.test", "jest", "vitest"}:
-        return True
-    return (exe in {"npm", "pnpm", "yarn", "bun", "cargo", "go", "mvn", "gradle", "make", "dotnet"}
-            and (words[1:2] == ["test"] or words[1:3] == ["run", "test"]))
+    return parse_invocation(command).executes_tests
 
 
 def assess(*, blocked=(), checks=(), expected=0):
@@ -80,29 +57,27 @@ class Acceptance:
         self.change = self.tests = False
 
     def update(self, request):
-        text = request.strip().lower().partition("```")[0].partition("[pasted text")[0]
-        if read_only_requested(request):
+        request = request if isinstance(request, TurnRequest) else TurnRequest.parse(request)
+        if request.read_only:
             self.restrict_to_read_only()
             return
-        if self.read_only or text.startswith(("如何", "怎么", "为什么", "解释", "how ", "why ", "请解释")):
+        if self.read_only or not request.clauses or request.clauses[0].question:
             return
-        clauses = [part for part in re.split(r"[，,。；;\n]", text)
-                   if not re.match(r"\s*(?:请)?(?:不要|不用|无需|不必|禁止|do not|don't|without)", part)]
-        intent = " ".join(clauses)
-        wants_test = bool(re.search(r"测试|pytest|\btests?\b", intent))
-        self.change |= bool(re.search(r"修复|修改(?:多个|这些|以下)?(?:代码|文件)|实现功能|编辑文件|"
-                                     r"\b(?:fix|modify|implement|refactor)\b", intent))
-        self.tests |= bool((self.change and wants_test) or re.search(r"确保测试通过|直到测试通过|tests? must pass", intent))
-        if re.search(r"(?:无需|不要|不用|不必)(?:运行|执行|跑)?测试|skip tests", text):
+        active = [c for c in request.clauses if not c.negative and not c.question]
+        change = any(c.has("修复", "实现功能", "编辑文件") or
+                     ("修改" in c.text and c.has("代码", "文件")) or
+                     c.has_words("fix", "modify", "implement", "refactor") for c in active)
+        self.change |= change
+        directives = {c.test_directive for c in request.clauses}
+        if TestDirective.WAIVED in directives:
             self.tests = False
+        elif TestDirective.REQUIRED in directives:
+            self.tests |= self.change or any(
+                c.has("确保测试通过", "直到测试通过") or c.has_words("tests must pass", "test must pass")
+                for c in active)
 
     def before_write(self, name, args):
-        if name == "apply_patch":
-            paths = re.findall(r"^\*\*\* (?:Update File|Add File|Delete File|Move to): (.+)$",
-                               str(args.get("patch", "")), re.M)
-        else:
-            paths = [args.get("path")]
-        return {p: _version(p) for p in paths if isinstance(p, str) and p}
+        return {path: _version(path) for path in write_paths(name, args)}
 
     def changed(self, before, *, integrated=False):
         changed = {path: now for path, old in before.items() if (now := _version(path)) != old}
@@ -165,9 +140,15 @@ class Acceptance:
         if any(_version(p) != v for p, v in self.tested.items()):
             self.test_status = "stale"
         changed = bool(self.files) and all(_version(p) == v for p, v in self.files.items())
-        no_repro = (self.test_status == "pass" and re.search(r"未复现|无法复现|已不存在|not reproducible", answer, re.I)
-                    and re.search(r"pytest|unittest|复现条件|复现步骤|回归用例|reproduction|\btest\b", answer, re.I))
-        claims_pass = re.search(r"测试(?:已|全部|均|都|成功)*通过|\btests? (?:all )?passed\b", answer, re.I)
+        statements = clauses(answer)
+        no_repro = (self.test_status == "pass"
+                    and any(c.has("未复现", "无法复现", "已不存在") or c.has_words("not reproducible") for c in statements)
+                    and any(c.has("复现条件", "复现步骤", "回归用例") or
+                            c.has_words("pytest", "unittest", "reproduction", "test") for c in statements))
+        claims_pass = any(("测试" in c.text and "通过" in c.text.partition("测试")[2]
+                           and not c.has("未通过", "没有通过", "不通过"))
+                          or c.has_words("tests passed", "test passed", "tests all passed", "test all passed")
+                          for c in statements)
         reasons = []
         if self.change and not changed and not no_repro:
             reasons.append("没有已确认的文件写入或子任务集成记录")

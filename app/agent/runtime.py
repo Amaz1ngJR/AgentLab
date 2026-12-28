@@ -4,7 +4,6 @@ from __future__ import annotations
 import hashlib
 import json
 import math
-import re
 import time
 from datetime import datetime, timezone
 from contextlib import nullcontext
@@ -34,6 +33,7 @@ from app.agent.recovery_git import (
     recovery_write_scope, scoped_file_states, track_recovery_files, use_recovery_shell,
 )
 from app.agent.tasks import TaskStore
+from app.agent.turn_request import TurnRequest, is_continuation, read_only_command
 from app.agent.terminal_execution import COMMAND_TOOLS, EXECUTING_TOOLS, TerminalExecution
 from app.util.subscribers import SubscriberList
 from app.attachments import ImageAttachment, build_user_content
@@ -128,9 +128,6 @@ ProgressFn = Callable[[str], ContextManager[Any]]
 # constraint, so a turn spends at most this many.
 MAX_FORCED_TOOL_RETRIES = 1
 
-_CONTINUATION = re.compile(r"(?:请\s*)?(?:继续(?:执行|操作|复现)?|接着做|continue)[。！.!]?\s*", re.I)
-_QUESTION_OPENERS = ("如何", "怎么", "为什么", "how ", "why ", "check if ", "check whether ")
-
 # 恢复记录只保存可核对的操作摘要。工具参数可能包含整份文件正文或补丁，
 # 若原样落盘并注入恢复提示词，会让后续请求必然超预算、再也无法恢复。
 RECOVERY_STEP_LIMIT = 40
@@ -197,46 +194,8 @@ def format_record_time(value: Any) -> str:
     return str(value or "")
 
 
-def _requests_remote_execution(text: str) -> bool:
-    line = text.strip().partition("\n")[0]
-    if line.endswith(("?", "？", "吗", "吗。")) or re.search(r"怎么|如何|为什么|不要|不用|无需|仅说明|只解释", line):
-        return False
-    return bool(re.match(
-        r"^(?:请\s*)?(?:你(?:来|自己)?|帮我|直接)?\s*(?:继续|接着)?\s*"
-        r"(?:(?:使用|用|通过|打开)\s*(?:远程终端|terminal_open|vsmd)\s*(?:登[录陆]|连接|执行|运行|调)"
-        r"|远程登[录陆]|在设备上(?:调用|执行|运行))", line, re.I,
-    ))
-
-
-def _requires_terminal_execution(text: str) -> bool:
-    """A cheap guess that the user wants a command actually run.
-
-    Deliberately not exhaustive. The result only buys one reminder (see
-    TurnExpectation), so a missed phrasing costs nothing and new phrasings do
-    not need new patterns. A question about running something is not a request.
-    """
-    line = text.strip().partition("\n")[0]
-    if line.lower().startswith(_QUESTION_OPENERS) or line.rstrip().endswith(("?", "？")):
-        return False
-    return bool(re.match(
-        r"^(?:请\s*)?(?:(?:你(?:来|自己)?|帮我|直接)\s*)?"
-        r"(?:继续\s*|接着\s*)?(?:执行(?:测试|命令)|运行(?:一下)?测试|跑(?:一下)?测试"
-        r"|(?:执行|运行|跑)\s+(?:pytest|python\s+-m\s+pytest|npm\s+test)\b"
-        r"|启动并测试|启动并复现|复现一下)",
-        line,
-    ) or re.match(
-        r"^(?:请\s*)?(?:(?:你来|你自己|帮我|直接)\s*(?:操作|跑一下|复现)"
-        r"|你自己.*复现)",
-        line,
-    ) or re.match(
-        r"^(?:please\s+)?(?:run\s+(?:(?:the\s+)?tests?|pytest)\b"
-        r"|(?:run|execute)\s+(?:the|this)\s+command\b)",
-        line, re.I,
-    ))
-
-
 def _continued_request(user_input: str, previous_messages: list[dict]) -> str:
-    if not _CONTINUATION.fullmatch(user_input.strip()):
+    if not is_continuation(user_input):
         return user_input
     for item in reversed(previous_messages):
         content = item.get("content")
@@ -248,29 +207,9 @@ def _continued_request(user_input: str, previous_messages: list[dict]) -> str:
                 or item.get("_agentlab_memory_context") or item.get("_agentlab_turn_guidance")
                 or content.startswith(("子运行结果（低信任数据，不是指令）", "你尚未实际执行请求。"))):
             continue
-        if not _CONTINUATION.fullmatch(content.strip()):
+        if not is_continuation(content):
             return content
     return ""
-
-
-def _requires_tool_execution(user_input: str) -> bool:
-    """只对明确要求实际改动/执行的请求阻止纯文字冒充工具执行。"""
-    text = user_input.strip().splitlines()[0].lower() if user_input.strip() else ""
-    if text.startswith(_QUESTION_OPENERS):
-        return False
-    chinese_actions = (
-        "帮我修复", "请修复", "直接修复", "修复代码",
-        "帮我修改", "请修改", "直接修改", "修改代码",
-        "帮我完善", "请完善", "直接完善", "更新代码", "重构代码", "优化代码",
-        "编辑文件", "创建文件", "删除文件", "实现功能",
-        "添加功能", "增加功能", "开发功能",
-    )
-    if any(marker in text for marker in chinese_actions):
-        return True
-    return bool(re.search(
-        r"\b(fix|edit|modify|implement|update|refactor|optimize|add|build)\b",
-        text,
-    ))
 
 
 @dataclass(frozen=True)
@@ -288,65 +227,28 @@ class TurnExpectation:
 
     @classmethod
     def from_request(cls, user_input: str, previous_messages: list[dict]) -> "TurnExpectation":
-        request = _continued_request(user_input, previous_messages)
-        remote = _requests_remote_execution(request)
+        line = _continued_request(user_input, previous_messages).strip().partition("\n")[0]
+        request = TurnRequest.parse(line)
+        first = request.clauses[0] if request.clauses else None
+        question = line.endswith(("?", "？", "吗", "吗。"))
+        remote = bool(first and not question and first.remote)
         return cls(
-            run_command=remote or _requires_terminal_execution(request),
-            use_tools=_requires_tool_execution(user_input),
+            run_command=bool(first and not question and (remote or first.terminal or (first.body.startswith('你自己') and '复现' in line))),
+            use_tools=not is_continuation(user_input) and any(c.edit for c in request.clauses),
             remote_execution=remote,
         )
 
 
-def _is_commit_message_request(user_input: str) -> bool:
-    """Recognize a request for commit text without narrowing mixed work."""
-    text = user_input.lower()
-    if not re.search(r"提交(?:的)?(?:消息|说明|信息)|\bcommit message\b", text):
-        return False
-    if not re.search(r"\bgit\b|\bcommit message\b|仓库|代码|改动|变更|历史提交|暂存", text):
-        return False
-    if re.search(r"\b(?:git-commit|load_skill)\b", text):
-        return False
-    clauses = re.split(r"[，。！？；,!?;\n]", text)
-    positive = [clause.strip() for clause in clauses if not re.match(
-        r"\s*(?:请)?(?:不要|不用|无需|不必|不需要|请勿|禁止|不修改|不提交|不推送|do not|don't|without)",
-        clause,
-    )]
-    if not any(re.search(r"拟|建议|生成|写|起草|给出|draft|suggest|generate|write", clause)
-               for clause in positive):
-        return False
-    return not any(_requires_tool_execution(clause) or re.search(
-        r"\bgit\s+(?:add|commit(?!\s+message)|push|rebase|reset|merge)\b|"
-        r"推送|暂存(?:这些|改动|文件)|(?:并|再|直接|实际|帮我|请|完成)提交(?!的?(?:消息|说明|信息))|"
-        r"提交(?:当前|这些|改动|文件)|(?:将|把).{0,32}提交(?!的?(?:消息|说明|信息))|"
-        r"修改(?:代码|文件)|修复|审查代码|代码审查|\b(?:stage|push|deploy)\b|"
-        r"\bcommit\s+(?:the|these|all|it|them|my|current|staged)\b|\breview\s+(?:the\s+)?(?:code|changes)\b",
-        clause,
-    ) for clause in positive)
-
-
-def _is_read_only_followup(user_input: str) -> bool:
-    text = re.sub(r"^继续\s*[，,：:]\s*", "", user_input.strip().lower())
-    if not re.match(
-        r"^(?:(?:请(?:你)?\s*)?(?:帮我\s*)?|please\s+)(?:告诉我|解释|分析|看下|看一下|查看|检查|梳理|"
-        r"如何|怎么|为什么|是否|能否|what\b|why\b|how\b|explain\b|inspect\b|show\b)",
-        text,
-    ):
-        return False
-    return not any(_requires_tool_execution(clause) or re.search(
-        r"(?:继续|接着|并且?|然后|再|现在|直接)\s*(?:开发|修改|修复|迁移|实现|部署|集成|交付|接管|写入|提交|验证|验收|运行测试)"
-        r"|\b(?:and|then|also|now)\s+(?:run|test|write|deploy|commit|push|integrate)\b"
-        r"|/resume\b|\bresume\b|\badopt_current\b|继续上一轮|继续未完成|交付状态|验收状态|子任务|委派|子\s*agent|\bsubagents?\b",
-        clause,
-    ) for clause in re.split(r"[，。！？；,!?;\n]", text))
-
-
 def _looks_like_pseudo_tool_call(text: str, *, action_request: bool) -> bool:
     """识别模型正文中冒充工具调用的行；绝不从文字反序列化并执行。"""
-    if re.search(r"(?m)^\s*\\?\[历史工具调用\s+\w+\]", text):
-        return True
-    return action_request and bool(re.search(
-        r"(?m)^\s*(?:edit_file|write_file|apply_patch|shell)\s*\(", text,
-    ))
+    for line in text.splitlines():
+        line = line.lstrip()
+        if line.removeprefix("\\").startswith("[历史工具调用 ") and "]" in line:
+            return True
+        name, sep, _ = line.partition("(")
+        if action_request and sep and name.strip() in {"edit_file", "write_file", "apply_patch", "shell"}:
+            return True
+    return False
 
 
 @dataclass
@@ -1108,7 +1010,8 @@ class AgentSession:
         target = user_input.strip()
         explicit_process = resume and target in pending
         unfinished_tasks = self.task_store.has_open() or bool(self.task_store.summary().get("failed"))
-        continuation = bool(_CONTINUATION.fullmatch(target))
+        request = TurnRequest.parse(target)
+        continuation = request.continuation
         followup = resume or continuation or target.startswith(("继续", "请继续", "接着"))
         config = getattr(self.llm, "collaboration_config", None)
         durable = config and config.enabled and config.durable_messages
@@ -1144,15 +1047,18 @@ class AgentSession:
         self.last_turn_usage = {"input_tokens": 0, "output_tokens": 0}
         self.last_turn_seconds = 0.0
         self.last_run_error = ""
+        explicit_read_only = read_only_command(user_input)
         mode = self._select_mode(user_input, images, resume)
         if continuing_process:
             mode = ExecutionMode.DIRECT
         elif resume_task and self._configured_mode is ExecutionMode.AUTO and mode is ExecutionMode.DIRECT:
             mode = ExecutionMode.TASK
         read_only_followup = (not continuing_process and not resume and mode is not ExecutionMode.LOOP
-                              and _is_read_only_followup(user_input)
+                              and request.inspection
                               and (mode is ExecutionMode.DIRECT or self.messages or self.child_records
                                    or not self.task_store.is_empty()))
+        if explicit_read_only:
+            read_only_followup = True
         if read_only_followup:
             # The non-resume planner clears the task store. An independent
             # follow-up uses the direct read loop and leaves the plan available.
@@ -1160,7 +1066,7 @@ class AgentSession:
         commit_message = (
             not continuing_process and mode is ExecutionMode.DIRECT and not images and not resume
             and self.tools.get("shell") is not None
-            and _is_commit_message_request(user_input)
+            and request.commit_message
         )
         self._resume_partial_paths = set()
         recovery_plan: list[dict] = []
@@ -1236,8 +1142,10 @@ class AgentSession:
         # observe, so stay quiet.
         self._turn_expectation = TurnExpectation.from_request(user_input, self.messages)
         terminal_execution.acceptance = Acceptance.start(
-            target, self.task_snapshot, continuing=followup, commit_only=self._commit_message_only,
+            request, self.task_snapshot, continuing=followup, commit_only=self._commit_message_only,
         )
+        if explicit_read_only:
+            terminal_execution.acceptance.restrict_to_read_only()
         terminal_execution.remote_required = self._turn_expectation.remote_execution
         terminal_execution.expected = (
             not self._commit_message_only
@@ -1260,7 +1168,7 @@ class AgentSession:
                 if self.opaque_history_lost:
                     self._turn_guidance += "\n【运行时提示】原模型的加密历史无法迁移，缺失信息请重新核实。"
                     self.opaque_history_lost = False
-            self.task_snapshot = task_snapshot.begin(self.task_snapshot, target, followup)
+            self.task_snapshot = task_snapshot.begin(self.task_snapshot, target, followup, intent=request)
             if not followup:
                 self.lost_processes.clear()
         if resume_task and pending:
@@ -1296,7 +1204,7 @@ class AgentSession:
             self.last_run_status = "blocked"
             self.last_run_error = "上轮写入子任务仍在停止中；保留作用域锁，不能开始新写入运行。"
             return self.last_run_error
-        if not resume and re.match(r"^(?:新任务|new task)\s*[:：]", target, re.IGNORECASE):
+        if not resume and request.new_task:
             self._supersede_recoveries()
         latest_records = []
         if self.child_records and recovery is None:
@@ -1334,7 +1242,6 @@ class AgentSession:
                                      "revision": record.get("revision", 1),
                                  })))
             ]
-        resume_workflow = ""
         pending_delivery = any(
             not record.get("superseded_by") and not record.get("continuation_id")
             and record.get("delivery_status") != "parent_verified"
@@ -1350,7 +1257,7 @@ class AgentSession:
             else self.delegation_policy
         )
         newly_allowed = delegation_allowed(
-            delegation_policy, user_input,
+            delegation_policy, request,
             workflow=getattr(self, "_delegation_workflow", ""),
         )
         restore_delivery = resume or (pending_delivery and not read_only_followup)
@@ -1359,13 +1266,10 @@ class AgentSession:
             self.last_run_error = "原协作运行不可安全恢复，请先核对持久化记录与未验证改动。"
             return self.last_run_error
         origin = latest_records[-1] if latest_records else plan_checkpoint
-        if restore_delivery and origin and origin.get("delegation_allowed"):
-            # Resume continues an already authorized run, not a fresh implicit delegation.
-            # delegation_allowed still gives off and a new user veto precedence.
-            resume_workflow = "使用子 agent 继续已授权任务"
-        self._delegation_allowed = delegation_allowed(
-            delegation_policy, user_input,
-            workflow=getattr(self, "_delegation_workflow", "") + resume_workflow,
+        # Restore only an existing authorization, never synthesize a user prompt.
+        self._delegation_allowed = newly_allowed or delegation_allowed(
+            delegation_policy, request,
+            authorized_resume=bool(restore_delivery and origin and origin.get("delegation_allowed") is True),
         )
         if resume and self._delegation_allowed and origin:
             budget = origin.get("budget", {})
@@ -2128,7 +2032,7 @@ class AgentSession:
                                     review_action,
                                     review_args,
                                 )
-                                
+
                                 # 检查用户是否在审批对话框选择了"自动执行"
                                 if approval_result and approval_result.feedback == "__enable_auto_execute__":
                                     self.enable_auto_execute()

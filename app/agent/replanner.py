@@ -12,7 +12,7 @@
     - 首次失败:置 failed,并追加一个不依赖原失败状态的补救任务；
       补救成功后恢复原逻辑任务，释放其下游依赖。
     - 子 Agent 不自动重派；子运行内部也关闭补救，保留规格、累计预算与交付产物。
-    - 已是重试任务再失败(content 带补救标记):只置 failed,不再追加,避免
+    - 已是重试任务再失败(retry_of 指向原任务):只置 failed,不再追加,避免
       无限追加导致 run 永不收敛。
 
 TaskStore 是唯一可信状态源,所有回写都通过它,Replanner 不持有独立任务副本。
@@ -32,7 +32,7 @@ from app.agent.tasks import (
     TaskStore,
 )
 
-# 补救任务 content 的前缀标记:用来识别"这是个重试任务",避免重试再失败时无限追加
+# 补救任务的展示前缀。重试关系由 retry_of 表示。
 _RETRY_PREFIX = "复查并修复:"
 
 
@@ -81,6 +81,8 @@ class Replanner:
             self._store.update_status(
                 task.id, BLOCKED,
                 evidence=outcome.evidence, error=outcome.error,
+                blocker={"reason": outcome.block_reason or "unconfirmed",
+                         "child_ids": list(outcome.blocked_children)},
                 note=f"blocked: {outcome.error}",
             )
             return PlanPatch(task_id=task.id, new_status=BLOCKED,
@@ -102,7 +104,7 @@ class Replanner:
         if not self._allow_retries or task.execution.get("executor") == "subagent":
             return PlanPatch(task_id=task.id, new_status=FAILED,
                              note="子 Agent 失败；保留规格和证据，等待显式恢复或重新规划")
-        is_retry = bool(task.retry_of) or task.content.startswith(_RETRY_PREFIX)
+        is_retry = bool(task.retry_of)
         if is_retry:
             return PlanPatch(task_id=task.id, new_status=FAILED,
                              note="重试任务再次失败,停止追加")

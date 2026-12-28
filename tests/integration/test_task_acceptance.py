@@ -73,6 +73,14 @@ def test_read_only_does_not_require_or_allow_writes(registry, tmp_path):
     assert not (tmp_path / "login.py").exists()
 
 
+@pytest.mark.parametrize("request_text", ["修复登录并运行测试，不要跳过测试", "修复登录并运行测试，不要删除测试用例",
+                                          "修复登录并执行 `pytest -q`"])
+def test_write_without_requested_test_cannot_complete(registry, request_text):
+    session = make_session(registry, [write("v1"), _resp_text("已修复"), _resp_text("已修复")])
+    assert "缺少可核对的测试退出结果" in session.chat(request_text)
+    assert session.last_run_status == "blocked"
+
+
 def test_no_reproduction_requires_real_check(registry, tmp_path):
     session = make_session(registry, [command("pytest tests/test_login.py"),
                                       _resp_text("pytest tests/test_login.py 未复现，测试通过")])

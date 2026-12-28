@@ -8,9 +8,8 @@ command families therefore never receive reusable suggestions.
 from __future__ import annotations
 
 from dataclasses import dataclass
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 import os
-import re
 import shlex
 from typing import Iterable
 
@@ -46,7 +45,6 @@ _BUILD_SUBCOMMANDS = {
 }
 _DANGEROUS_GIT_FLAGS = {"--ext-diff", "--textconv"}
 _ADVANCED_TOKEN_MARKERS = ("$", "`", "*", "?")
-_WINDOWS_DRIVE = re.compile(r"^[A-Za-z]:[\\/]")
 
 
 @dataclass(frozen=True)
@@ -130,7 +128,7 @@ def _contains_advanced_syntax(tokens: Iterable[str]) -> bool:
 
 def _program_name(token: str) -> str:
     """Normalize POSIX and Windows executable spellings for rule matching."""
-    name = re.split(r"[\\/]", token.strip('"\''))[-1].lower()
+    name = PureWindowsPath(token.strip('"\'')).name.lower()
     for suffix in (".exe", ".cmd", ".bat"):
         if name.endswith(suffix):
             return name[: -len(suffix)]
@@ -171,7 +169,7 @@ def _outside_workspace_argument(
             else:
                 continue
         if token in {".", ".."} or token.startswith(("./", "../", "~/", "/")) \
-                or _WINDOWS_DRIVE.match(token):
+                or PureWindowsPath(token).is_absolute():
             candidate = Path(token).expanduser()
             if not candidate.is_absolute():
                 candidate = cwd / candidate

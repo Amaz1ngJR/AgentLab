@@ -44,6 +44,18 @@ def test_no_partial_edits(bad):
     assert store.snapshot() == before
 
 
+def test_blocked_requeue_uses_reason_not_localized_text():
+    store = graph()
+    task = store.get("T2")
+    task.execution["blocker"] = {"reason": "approval_denied"}
+    task.error = "unavailable"
+    with pytest.raises(PatchError, match="user_denied"):
+        candidate(store, [OPS[-1]])
+    task.execution["blocker"] = {"reason": "acceptance"}
+    task.error = "policy.py has not been tested"
+    assert candidate(store, [OPS[-1]]).get("T2").status == "pending"
+
+
 def test_active_and_pending_delivery():
     with pytest.raises(PatchError, match="task_not_stopped"):
         candidate(graph(), OPS, active={"T2"})

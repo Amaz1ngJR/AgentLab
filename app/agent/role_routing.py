@@ -1,14 +1,13 @@
 """Select a role profile before constructing a client or sharing history."""
 from __future__ import annotations
 
-import re
 from copy import deepcopy
 from dataclasses import dataclass, field
 from typing import Any
 from urllib.parse import urlsplit
 
 from app.config.loader import check_model_egress, load_config
-from app.config.schemas import LLMConfig
+from app.config.schemas import LLMConfig, valid_profile_name
 from app.models.context_window import DEFAULT_CONTEXT_LIMIT, positive_int
 from app.models.router import _PROVIDERS, build_model_router
 
@@ -24,22 +23,24 @@ def _config(parent) -> LLMConfig | None:
 def _local(cfg: LLMConfig) -> bool:
     if cfg.provider not in _PROVIDERS or cfg.provider == "openai_chatgpt":
         return False
-    target = urlsplit(cfg.base_url or "")
-    return (target.scheme in {"http", "https"}
-            and re.fullmatch(r"(?:localhost|127\.0\.0\.1|\[::1\])(?::[0-9]+)?",
-                             target.netloc.lower()) is not None)
+    try:
+        target = urlsplit(cfg.base_url or "")
+        port = target.port
+    except ValueError:
+        return False
+    if target.scheme not in {"http", "https"} or target.hostname not in {"localhost", "127.0.0.1", "::1"}:
+        return False
+    host = "[::1]" if target.hostname == "::1" else target.hostname
+    # Reject userinfo, malformed IPv6 suffixes and ambiguous ports.
+    return target.netloc.lower() == (host if port is None else f"{host}:{port}")
 
 
 def _destination(cfg: LLMConfig) -> tuple:
     return (cfg.provider, cfg.model, cfg.base_url, cfg.api_key, cfg.auth_token, cfg.chatgpt_account)
 
 
-def _valid_alias(name) -> bool:
-    return isinstance(name, str) and bool(re.fullmatch(r"[A-Za-z0-9_-][A-Za-z0-9_.-]{0,127}", name))
-
-
 def _load(name: str) -> LLMConfig:
-    if not _valid_alias(name):
+    if not valid_profile_name(name):
         raise RouteError("invalid_profile")
     try:
         cfg = load_config(profile_name=name)
@@ -141,7 +142,7 @@ def select_route(parent, role: str, profiles: dict[str, list[str]], *, explicit=
             rejected = "invalid_profile"
             continue
         reason = "explicit" if explicit is not None else ("fallback" if index else "role_profile")
-        requested = candidates[0] if _valid_alias(candidates[0]) else None
+        requested = candidates[0] if valid_profile_name(candidates[0]) else None
         return Route(requested, name, reason, source.profile_name != name,
                      parent, source, deepcopy(target))
     raise RouteError(rejected)

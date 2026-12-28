@@ -2,7 +2,6 @@
 import copy
 import logging
 import queue
-import re
 import threading
 import time
 from collections import deque
@@ -13,7 +12,7 @@ from app.agent.budget_ledger import BudgetLedger
 from app.agent.cancel import Cancelled
 from app.agent.events import RunEvent
 from app.agent.role_routing import select_route
-from app.agent.tasks import Task
+from app.agent.tasks import Task, valid_task_key
 from app.storage.run_tree_store import apply_usage, usage_receipt
 from app.tools.registry import ToolExecutionError
 from app.util.redact import redact
@@ -70,8 +69,8 @@ class RunTree:
         self.usage = {"input_tokens": 0, "output_tokens": 0}
         self.unknown = {}
         self.rejections = []
-        match = re.search(r"(?:指定模型|使用模型|model_profile)\s*[:：=]\s*([\w.-]+)", manager.context)
-        self.explicit_profile = match[1] if match else None
+        from app.agent.turn_request import profile_directive
+        self.explicit_profile = profile_directive(manager.context)
         self.outcome = None
         self._frozen_branches = set()
 
@@ -453,7 +452,7 @@ class RunTree:
             raise ValueError("expired_branch")
         for task in tasks:
             if (set(task) != {"key", "role", "instruction"} or task["role"] not in {"research", "reviewer"}
-                    or not re.fullmatch(r"[\w-]{1,48}", task["key"]) or not task["instruction"].strip()):
+                    or not valid_task_key(task["key"], 48) or not task["instruction"].strip()):
                 raise ValueError("invalid_leaf")
             key = f"{parent['task_id']}:{batch[:10]}:{task['key']}"
             if candidate.get(key):

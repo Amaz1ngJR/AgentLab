@@ -6,20 +6,14 @@ Blocking reads can be isolated, but writes must implement cooperative cancellati
 """
 from __future__ import annotations
 
-import re
 import threading
 import contextvars
 from contextlib import contextmanager
 from typing import Callable, Iterator, TypeVar
 
-from app.agent.delegation_policy import delegation_vetoed, instruction_text, read_only_requested
+from app.agent.turn_request import Delegation, TurnRequest
 
 T = TypeVar("T")
-
-# 仅识别独立的停止指令，不把一般补充说明或引用的示例作为撤销。
-_STOP = re.compile(
-    r"(?:^|[，,。！!；;\n])\s*(?:请)?(?:立即|马上|先)?(?:停止(?:执行|运行)?|暂停执行|stop(?: execution)?)"
-    r"\s*(?=$|[，,。！!；;.\n])", re.I)
 
 
 class Cancelled(Exception):
@@ -90,12 +84,18 @@ class CancelToken:
         return self._event.wait(timeout)
 
     def steer(self, text: str) -> bool:
-        """Queue user input; only the execution thread may mutate conversation history."""
+        """Trusted user input, including legacy natural-language restrictions."""
+        request = TurnRequest.parse(text)
+        return self._enqueue(text, read_only=request.read_only,
+                             veto=request.delegation is Delegation.VETO, stop=request.stop)
+
+    def steer_from_parent(self, text: str, *, read_only: bool) -> bool:
+        """Child controls are explicit. Never interpret agent prose as user commands."""
+        return self._enqueue(text, read_only=read_only, veto=False, stop=False)
+
+    def _enqueue(self, text: str, *, read_only: bool, veto: bool, stop: bool) -> bool:
         if not text.strip():
             raise ValueError("steer input must not be empty")
-        veto = delegation_vetoed(text)
-        read_only = read_only_requested(text)
-        stop = _STOP.search(instruction_text(text))
         with self._lock:
             if self._cancelled or not self._accepting_steering:
                 return False

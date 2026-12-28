@@ -16,7 +16,6 @@
 from __future__ import annotations
 
 import copy
-import re
 from dataclasses import dataclass, field
 
 # ── 任务状态 ────────────────────────────────────────────────────────────────
@@ -64,6 +63,26 @@ class Task:
     recovered_by: str | None = None
 
 
+def valid_task_key(value: str, limit: int = 128) -> bool:
+    return (isinstance(value, str) and 1 <= len(value) <= limit
+            and all(c.isalnum() or c in "-_" for c in value))
+
+
+def _legacy_delivery_ids(message: str) -> list[str]:
+    """Read pre-blocker checkpoints only. A partial or ambiguous record cannot be resumed."""
+    prefix = "委派尚未交付："
+    if not isinstance(message, str) or not message.startswith(prefix):
+        return []
+    ids = []
+    for entry in message.removeprefix(prefix).split(";"):
+        sid, _, state = entry.strip().partition(": ")
+        status, _, delivery = state.partition("/")
+        if not all(valid_task_key(part) for part in (sid, status, delivery)):
+            return []
+        ids.append(sid)
+    return ids
+
+
 class TaskStore:
     """会话级任务清单 —— 任务状态的唯一可信来源。
 
@@ -88,14 +107,18 @@ class TaskStore:
 
     def reconcile_verified_deliveries(self, accepted: set[str]) -> None:
         """Clear stale legacy blockers without marking their owning tasks complete."""
-        prefix = "委派尚未交付："
         for task in self._tasks:
-            if (task.status != BLOCKED or task.execution.get("child_run_id") or task.recovered_by
-                    or not task.error.startswith(prefix)):
+            if task.status != BLOCKED or task.execution.get("child_run_id") or task.recovered_by:
                 continue
-            entries = [re.fullmatch(r"([\w-]+): [\w-]+/[\w-]+", entry.strip())
-                       for entry in task.error.removeprefix(prefix).split(";")]
-            if all(entry is not None and entry[1] in accepted for entry in entries):
+            blocker = task.execution.get("blocker")
+            if blocker is None:
+                children = _legacy_delivery_ids(task.error)
+            elif isinstance(blocker, dict) and blocker.get("reason") == "delivery":
+                children = blocker.get("child_ids")
+            else:
+                continue
+            if (isinstance(children, list) and children
+                    and all(isinstance(sid, str) and sid in accepted for sid in children)):
                 self.update_status(task.id, PENDING, error="", note="resume after verified delegation")
 
     # ── 轻量路径(todo_write / CLI)───────────────────────────────────────────
@@ -139,21 +162,25 @@ class TaskStore:
                 continue
             if task.execution.get("executor") == "tree_leaf":
                 task.status = BLOCKED
+                task.execution["blocker"] = {"reason": "interrupted"}
                 task.error = "interrupted tree leaf; explicit new attempt required"
                 continue
             if task.execution.get("executor") == "subagent":
                 spec = task.execution.get("subagent") or {}
                 if not isinstance(spec, dict) or spec.get("read_only") is not True:
                     task.status = BLOCKED
+                    task.execution["blocker"] = {"reason": "interrupted"}
                     task.history.append("interrupted write: inspect worktree before replanning")
                     continue
                 if task.execution.get("retries", 0) >= spec.get("retry_limit", 0):
                     task.status = BLOCKED
+                    task.execution["blocker"] = {"reason": "retry_limit"}
                     task.error = "retry_limit exhausted; explicit new task required"
                     continue
                 task.execution["retries"] = task.execution.get("retries", 0) + 1
             previous = task.status
             task.status = PENDING
+            task.execution.pop("blocker", None)
             task.history.append(f"-> pending (resume from {previous})")
             count += 1
         return count
@@ -211,6 +238,7 @@ class TaskStore:
         evidence: str | None = None,
         error: str | None = None,
         note: str | None = None,
+        blocker: dict | None = None,
     ) -> Task | None:
         """更新任务状态并追加一条 history。未知状态规范化为 pending。
 
@@ -223,6 +251,10 @@ class TaskStore:
         if status not in _ALL_STATUS:
             status = PENDING
         task.status = status
+        if blocker is not None:
+            task.execution["blocker"] = blocker
+        elif status != BLOCKED:
+            task.execution.pop("blocker", None)
         if evidence is not None:
             task.evidence = evidence
         if error is not None:

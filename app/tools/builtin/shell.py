@@ -52,8 +52,7 @@ _EXIT_CODE_RE = re.compile(r"\[exit code: (-?\d+)\]")
 def reported_exit_code(output: str) -> int | None:
     """Extract the exit status appended by _run_shell; the last marker wins.
 
-    A non-zero exit is a normal tool result, so callers that need pass/fail
-    semantics (for example delivery verification) read the status from here.
+    Display only. Verification must use the host's TerminalExecution receipt.
     """
     matches = _EXIT_CODE_RE.findall(output or "")
     return int(matches[-1]) if matches else None

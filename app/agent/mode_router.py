@@ -5,7 +5,7 @@
 """
 from __future__ import annotations
 
-import re
+from app.agent.turn_request import Clause, instruction_text, read_only_command
 from dataclasses import dataclass
 from enum import StrEnum
 from typing import Any, Mapping
@@ -111,7 +111,9 @@ def select_mode(
     已有未完成任务只会在用户明确要求继续时进入 Task，避免普通聊天意外恢复旧任务。
     当 profile 禁用编排时始终返回 Direct，保持 legacy 行为。
     """
-    text = (user_input or "").strip().lower()
+    if read_only_command(user_input or ""):
+        return ExecutionMode.DIRECT
+    text = instruction_text(user_input or "").strip().lower()
     state = _coerce_state(session_state)
     if not state.orchestrate_enabled:
         return ExecutionMode.DIRECT
@@ -145,7 +147,7 @@ def _coerce_state(value: SessionState | Mapping[str, Any] | None) -> SessionStat
 
 def _words(text: str) -> set[str]:
     """按非字母数字切词，用于英文整词匹配。"""
-    return set(re.findall(r"[a-z0-9]+", text))
+    return set(Clause.parse(text.replace("_", " ")).words)
 
 
 def _has_resume_intent(text: str) -> bool:

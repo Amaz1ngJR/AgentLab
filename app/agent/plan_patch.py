@@ -2,13 +2,12 @@
 import copy
 import hashlib
 import json
-import re
 from uuid import uuid4
 
 from app.agent.events import RunEvent
 from app.agent.execution_plan import ExecutionPlan, ExecutionPolicy, PlannedTask, parse_execution_plan, validate_execution_plan
 from app.agent.subagents import SubagentSpec
-from app.agent.tasks import BLOCKED, PENDING, Task
+from app.agent.tasks import BLOCKED, PENDING, Task, valid_task_key
 from app.util.redact import redact
 
 
@@ -60,7 +59,7 @@ def _validate(candidate, available_tools):
 
 
 def _new_task(op):
-    if not re.fullmatch(r"[\w-]{1,128}", op["id"]) or not op["content"].strip():
+    if not valid_task_key(op["id"]) or not op["content"].strip():
         raise PatchError("invalid_task")
     deps = op.get("dependencies", [])
     if not isinstance(deps, list) or len(set(deps)) != len(deps) or any(not isinstance(d, str) for d in deps):
@@ -107,8 +106,14 @@ def build_candidate(store, operations, *, available_tools, active, pending_deliv
             raise PatchError("immutable_leaf")
         if key in pending_delivery or meta.get("delivery_for"):
             raise PatchError("pending_delivery")
-        if meta.get("denied") or re.search(r"拒绝|取消|denied|cancelled|policy|retry_limit", task.error, re.I):
+        blocker = meta.get("blocker")
+        if meta.get("denied") or (isinstance(blocker, dict) and blocker.get("reason") == "approval_denied"):
             raise PatchError("user_denied")
+        # A legacy error message is not a retry authorization. Only a known
+        # recoverable block can be changed automatically.
+        if task.status == BLOCKED and (blocker is not None or task.error):
+            if not isinstance(blocker, dict) or blocker.get("reason") not in ("dependency", "acceptance"):
+                raise PatchError("unsafe_attempt")
         if kind == "add_dependency":
             if op["depends_on"] in task.dependencies:
                 raise PatchError("duplicate_dependency")
@@ -267,7 +272,7 @@ class PlanController:
             return dict(status="accepted", revision=previous["revision"], affected=previous["affected"])
         proposal = args.get("proposal_id")
         try:
-            if not re.fullmatch(r"[\w-]{1,128}", mid):
+            if not valid_task_key(mid):
                 raise PatchError("invalid_patch_id")
             if args["base_revision"] != group.revision:
                 raise PatchError("stale_revision")

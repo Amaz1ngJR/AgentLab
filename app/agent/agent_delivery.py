@@ -11,7 +11,8 @@ from pathlib import Path
 
 from app.agent.approval import request_tool_approval
 from app.agent.cancel import Cancelled, CancelToken
-from app.tools.builtin.shell import reported_exit_code
+from app.agent.terminal_execution import TerminalExecution
+from app.config.loader import use_workspace_root
 from app.tools.registry import Tool, ToolExecutionError
 from app.workspace.worktree import WorktreeManager
 
@@ -27,6 +28,22 @@ def _approve_delivery(approval, tool, action, args, cancel: CancelToken, *, phas
     if not decision.approved:
         raise ToolExecutionError(f"{phase} approval denied")
     cancel.raise_if_cancelled()
+
+
+def _verify_delivery(command, cwd, tools, shell, approval, timeout, cancel):
+    """A tool preview can be truncated or contain arbitrary stdout. Require one host receipt."""
+    cancel.raise_if_cancelled()
+    args = {"command": command, "cwd": str(cwd), "timeout": timeout}
+    execution = TerminalExecution()
+    with use_workspace_root(cwd):
+        action = shell.approval_action(args)
+        if action:
+            _approve_delivery(approval, shell, action, args, cancel, phase="verification")
+        with execution.observe():
+            output, error = tools.execute("shell", args, approved_action=action, cancel=cancel)
+    code = execution.exit_code if len(execution.exit_codes) == 1 else None
+    return {"command": command, "output": output[:4000], "error": bool(error) or code != 0,
+            "exit_code": code}
 
 
 def scope_state(workspace: Path, scopes: tuple[str, ...]) -> dict[str, str]:
@@ -56,7 +73,6 @@ def scope_state(workspace: Path, scopes: tuple[str, ...]) -> dict[str, str]:
 def _integrate_shared(result, *, workspace, tools, approval, checks, cancel, file_scope,
                       adopt_current, check_timeout_seconds, commit_guard):
     """Shared writes already exist: verify their frozen state, never replay a patch."""
-    from app.config.loader import use_workspace_root
     original = result.metrics.get("shared_artifact")
     if not file_scope or original is None:
         raise ToolExecutionError("shared workspace artifact is missing; review required")
@@ -69,20 +85,10 @@ def _integrate_shared(result, *, workspace, tools, approval, checks, cancel, fil
         raise ToolExecutionError("verification requires an allowed shell tool")
     evidence = []
     for command in checks:
-        cancel.raise_if_cancelled()
-        args = {"command": command, "cwd": str(workspace), "timeout": check_timeout_seconds}
-        with use_workspace_root(workspace):
-            action = shell.approval_action(args)
-            if action:
-                _approve_delivery(approval, shell, action, args, cancel, phase="verification")
-            output, error = tools.execute("shell", args, approved_action=action, cancel=cancel)
-        exit_code = reported_exit_code(output)
-        failed = bool(error) or (exit_code is not None and exit_code != 0)
-        evidence.append({"command": command, "output": output[:4000],
-                         "error": failed, "exit_code": exit_code})
+        evidence.append(_verify_delivery(command, workspace, tools, shell, approval, check_timeout_seconds, cancel))
         if scope_state(workspace, file_scope) != expected:
             raise ToolExecutionError("verification changed the deliverable; review required")
-        if failed:
+        if evidence[-1]["error"]:
             return {"status": "verification_failed", "workspace_mode": "shared", "evidence": evidence}
     cancel.raise_if_cancelled()
     if scope_state(workspace, file_scope) != expected:
@@ -171,7 +177,6 @@ def integrate_result(result, *, workspace: Path, tools, approval, checks: list[s
                      file_scope: tuple[str, ...] = (), adopt_current: bool = False,
                      check_timeout_seconds: int = 60):
     """Verify exact patch, approve exact artifact, revalidate baseline, then apply once."""
-    from app.config.loader import use_workspace_root
     if result.delivery_status in {"integrated", "parent_verified"}:
         return {"status": result.delivery_status, "already_integrated": True}
     if adopt_current and (result.worktree is not None or result.delivery_status not in {"applied_unverified", "no_changes"}):
@@ -199,18 +204,9 @@ def integrate_result(result, *, workspace: Path, tools, approval, checks: list[s
     patch = patch_bytes(manager, result.worktree)
     evidence = []
     for command in checks:
-        cancel.raise_if_cancelled()
-        args = {"command": command, "cwd": str(result.worktree.path), "timeout": check_timeout_seconds}
-        with use_workspace_root(result.worktree.path):
-            action = shell.approval_action(args)
-            if action:
-                _approve_delivery(approval, shell, action, args, cancel, phase="verification")
-            output, error = tools.execute("shell", args, approved_action=action, cancel=cancel)
-        exit_code = reported_exit_code(output)
-        failed = bool(error) or (exit_code is not None and exit_code != 0)
-        evidence.append({"command": command, "output": output[:4000],
-                         "error": failed, "exit_code": exit_code})
-        if failed:
+        evidence.append(_verify_delivery(command, result.worktree.path, tools, shell, approval,
+                                         check_timeout_seconds, cancel))
+        if evidence[-1]["error"]:
             return {"status": "verification_failed", "evidence": evidence}
     cancel.raise_if_cancelled()
     if patch_bytes(manager, result.worktree) != patch:
