@@ -453,7 +453,17 @@ class RuntimeService:
         handler = self.router.loop_handler
         if handler is None:
             return "Loop 功能尚未初始化。"
+        if '--review' in command.split() or command.split()[:2] == ['/loop', 'resume']:
+            with self.observe_current_model_requests():
+                return handler.handle_loop_command(command)
         return handler.handle_loop_command(command)
+
+    def handle_review_command(self, command: str) -> str | None:
+        handler = self.router.loop_handler
+        if handler is None:
+            return "Loop 功能尚未初始化。"
+        with self.observe_current_model_requests():
+            return handler.handle_review_command(command)
 
     def loop_session(self):
         """返回 Loop 适配器需要的当前 Session。"""

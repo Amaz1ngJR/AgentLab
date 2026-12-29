@@ -14,7 +14,6 @@ from __future__ import annotations
 
 import difflib
 import os
-import re
 import shlex
 import shutil
 import stat
@@ -265,55 +264,43 @@ def close_vscode_diff(handle) -> None:
 # 命令文本里尽力解析出"会被写入的文件路径",让 CLI 能在执行前后做 diff。
 # 只做保守的启发式匹配,匹配不到就返回空(退化为不显示 diff,不影响主流程)。
 
-# 重定向: `> path` / `>> path` / `1> path` / `2>> path`(取路径,忽略 fd 号)
-_REDIRECT_RE = re.compile(r"(?:^|\s)\d*>{1,2}\s*([^\s;&|<>]+)")
-# tee: `tee path` / `tee -a path ...`(可能多个目标,逐个取)
-_TEE_RE = re.compile(r"(?:^|\s|\|)\s*tee\s+((?:-a\s+)?[^\s;&|]+(?:\s+[^\s;&|-][^\s;&|]*)*)")
-# sed 原地编辑: `sed -i ...  path`(GNU/BSD 都近似,取末尾非选项参数)
-_SED_I_RE = re.compile(r"(?:^|\s|;|&&|\|)\s*sed\b[^;&|]*\s-i\b([^;&|]*)")
-
-
-def _unquote(tok: str) -> str:
-    """去掉 shell 引号,失败原样返回。"""
-    try:
-        parts = shlex.split(tok)
-        return parts[0] if parts else tok
-    except ValueError:
-        return tok.strip("'\"")
-
-
 def shell_write_targets(command: str) -> list[str]:
-    """从 shell 命令文本里解析出可能被写入的文件路径(去重,保序)。
-
-    覆盖最常见的三类:重定向 `>`/`>>`、`tee`、`sed -i`。解析不到返回空列表。
-    这是启发式,不追求完备 —— 目标是把"模型用 shell 偷偷改文件"的高频写法
-    捞出来做 diff,漏掉的极端写法退化为不显示,不影响正确性。
-    """
+    """仅供大仓库的 diff 预览。按 shell 参数分组，绝不作为授权或验收依据。"""
     if not command:
         return []
-    targets: list[str] = []
+    lexer = shlex.shlex(command, posix=True, punctuation_chars=True)
+    lexer.whitespace_split = True
+    try:
+        tokens = list(lexer)
+    except ValueError:
+        return []
+    targets, argv = [], []
 
-    def _add(raw: str) -> None:
-        p = _unquote(raw.strip())
-        # 跳过 /dev/null、fd 重定向(&1)、进程替换等非普通文件
-        if not p or p.startswith("&") or p.startswith("/dev/"):
-            return
-        if p not in targets:
-            targets.append(p)
+    def add(path):
+        if path and not path.startswith(("&", "/dev/")) and path not in targets:
+            targets.append(path)
 
-    for m in _REDIRECT_RE.finditer(command):
-        _add(m.group(1))
-    for m in _TEE_RE.finditer(command):
-        # tee 后面可能是 "-a a.txt b.txt",拆开逐个加
-        for tok in m.group(1).split():
-            if tok in ("-a", "--append"):
-                continue
-            _add(tok)
-    for m in _SED_I_RE.finditer(command):
-        toks = [t for t in m.group(1).split() if t]
-        # sed -i 的文件通常是最后一个非选项、非脚本参数;保守取末尾一个
-        if toks:
-            _add(toks[-1])
+    redirect = False
+    for token in [*tokens, ";"]:
+        if token in (">", ">>", "&>", "&>>"):
+            redirect = True
+        elif token and not token.strip(";&|()"):
+            if argv:
+                program = os.path.basename(argv[0])
+                if program == "tee":
+                    for arg in argv[1:]:
+                        if not arg.startswith("-"):
+                            add(arg)
+                elif program == "sed" and len(argv) >= 4 and any(
+                        arg.startswith(("-i", "--in-place")) for arg in argv[1:]):
+                    add(argv[-1])
+            argv.clear()
+            redirect = False
+        elif redirect:
+            add(token)
+            redirect = False
+        else:
+            argv.append(token)
     return targets
 
 

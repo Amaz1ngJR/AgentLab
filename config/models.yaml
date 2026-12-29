@@ -9,6 +9,10 @@
 
 collaboration: true  # 启用多 Agent 协作并在本地保存协作消息，设为 false 关闭
 
+review:
+  enabled: false    # /review；关闭后仍可查询历史
+  allow_fix: false  # 开发开关：仅显式 /review fix 和 /loop start --review
+
 models:
   codex:
     provider: openai_chatgpt

@@ -106,7 +106,8 @@ class WorktreeManager:
             Path(index + ".lock").unlink(missing_ok=True)
 
     def create(self, worktree_id: str, require_clean_base: bool = False, *,
-               detached: bool = False, include_uncommitted: bool = False) -> WorktreeInfo:
+               detached: bool = False, include_uncommitted: bool = False,
+               frozen_tree: str | None = None) -> WorktreeInfo:
         """创建隔离 worktree。
 
         Args:
@@ -134,17 +135,20 @@ class WorktreeManager:
         base_branch = self._get_current_branch()
         base_commit = self._get_current_commit()
         parent_commit = base_commit if include_uncommitted else None
-        parent_index_tree = self._run_git("write-tree").stdout.strip() if include_uncommitted else None
+        # Review has already preflighted a private tree. Never re-add untrusted files
+        # or refresh the user's index between that check and worktree creation.
+        parent_index_tree = (self._run_git("write-tree").stdout.strip()
+                             if include_uncommitted and frozen_tree is None else None)
         if include_uncommitted:
-            fingerprint = self.state_fingerprint()
-            tree = self.snapshot_tree()
+            fingerprint = None if frozen_tree else self.state_fingerprint()
+            tree = frozen_tree or self.snapshot_tree()
             # A private Git object, not a commit on the user's branch or index.
             base_commit = self._run_git(
                 "-c", "user.name=AgentLab", "-c", "user.email=agentlab@localhost",
                 "-c", "commit.gpgsign=false", "commit-tree", tree, "-p", parent_commit,
                 "-m", "AgentLab isolated workspace baseline",
             ).stdout.strip()
-            if self.state_fingerprint() != fingerprint:
+            if fingerprint is not None and self.state_fingerprint() != fingerprint:
                 raise ValueError("工作区在快照期间发生变化，请重试")
 
         # worktree 路径：data/worktrees/<worktree_id>
@@ -158,7 +162,11 @@ class WorktreeManager:
         # 创建新分支并关联 worktree
         branch_name = f"worktree/{worktree_id}"
         try:
-            if detached:
+            if frozen_tree and detached:
+                self._run_git("-c", "core.hooksPath=/dev/null", "-c", "core.autocrlf=false",
+                              "worktree", "add", "--detach",
+                              str(worktree_path), base_commit)
+            elif detached:
                 self._run_git("worktree", "add", "--detach", str(worktree_path), base_commit)
             else:
                 self._run_git("worktree", "add", "-b", branch_name, str(worktree_path), base_commit)

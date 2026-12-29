@@ -232,6 +232,27 @@ agentlab -w . --session <会话ID>      # 打开指定会话，替换整个占�
 
 结束后用 `/loop evidence` 查看验证结果，`/loop diff` 查看改动。若循环中断，可用 `/loop resume` 继续。
 
+### 审查当前改动（实验功能，默认关闭）
+
+在 [config/models.yaml](config/models.yaml) 将 `review.enabled` 设为 `true` 后，在 Git 仓库根目录使用 `/review`。审查按 HEAD 到最终文件的差异进行，包含未忽略的新文件，不单独检查暂存版本，也不运行验证命令。`/review show <review_id>` 可在同一会话和工作区查看历史，关闭开关后仍可用。
+
+仅供开发联调：再将 `review.allow_fix` 设为 `true`，才可显式启动以下两种模式。它们不会改变普通聊天或 `/loop start` 的行为。
+
+```text
+/review fix --threshold P1 --max-fixes 3 :: python -m pytest -q tests/test_login.py
+/loop start <goal_id> --review
+```
+
+第一种从当前文件开始，交付只含修复增量。第二种要求工作区干净，先在隔离树执行本会话的 Goal。使用 `/loop evidence <loop_id>` 查看每轮验证和复查，`/loop diff <loop_id>` 查看增量摘要和复现命令。隔离树留在 `data/worktrees/`，不自动应用、提交或推送。生成修复方案或等待写入审批时取消，可用 `/loop resume <loop_id>` 沿用原批次重新生成方案并审批。写入结果未知时只保留现场供人工检查。
+
+**使用 pytest 验证时**，请直接运行 `pytest` 或 `python -m pytest`，并允许在隔离树写入临时 JUnit 报告。程序会自动添加报告参数，执行结束后清理报告。仅收集、全部跳过、全部预期失败或缺少有效报告都会阻塞验证。自动新增的回归测试使用运行 AgentLab 的 Python 解释器，该环境需安装 pytest。
+
+在 Windows PowerShell 中，可使用 `/review fix :: .\.venv\Scripts\python.exe -m pytest -q`。路径含空格时可使用 `/review fix :: & 'C:\Dev Tools\Python\python.exe' -m pytest -q`。验证命令请直接指定解释器或 pytest 可执行文件，避免变量展开、管道和串联命令。
+
+**验证失败时**，程序可处理两类能定位到本次修改的 Python 错误。一类是 pytest 断言直接引用了唯一可编辑的已修改模块，另一类是 `python -m py_compile` 明确指出了已修改文件中的语法错误。局部变量或参数遮蔽导入名、环境异常、无法定位或其他非零退出都会停止自动修复。修复后会重新执行验证。复核时需要原问题位置的修改或删除证据。只改 Python 注释或格式不能关闭问题。
+
+**只在可信项目上批准验证命令。** Git worktree 只隔离文件版本，默认 `approval-only` 下命令仍有当前用户的系统权限。macOS 使用 POSIX 目录描述符，Windows 使用本地盘上的原生文件句柄。两端均拒绝链接和嵌套仓库中的修复写入，Windows 还拒绝目录联接等重解析点。涉及受保护路径、P0 或证据不完整时停止并交给人工处理。删除会话会清除关联的审查数据库记录，磁盘上的隔离目录仍保留。详见[设计与验收计划](docs/auto_review_repair_loop.md)。
+
 ## 常用命令
 
 以下命令在 AgentLab 对话中输入，不是在系统终端中执行。

@@ -131,6 +131,13 @@ def test_close_vscode_diff_terminates_handle():
 
 # ── shell 命令文件改动探测 ────────────────────────────────────────────────────
 
+def test_shell_targets_handle_quoted_paths():
+    assert diff.shell_write_targets("echo 'hi > fake.txt' > 'some file.txt'") == ["some file.txt"]
+    assert diff.shell_write_targets("cat x|tee 'a 1' 'b 2'") == ["a 1", "b 2"]
+    assert diff.shell_write_targets("echo 'tee a.log'") == []
+    assert diff.shell_write_targets("echo > 'unfinished") == []
+
+
 def test_shell_targets_append_redirect():
     cmd = "printf 'x\\n' >> /tmp/a.env && tail -3 /tmp/a.env"
     assert diff.shell_write_targets(cmd) == ["/tmp/a.env"]

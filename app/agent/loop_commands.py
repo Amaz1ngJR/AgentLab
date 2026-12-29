@@ -5,9 +5,12 @@
 from __future__ import annotations
 
 import uuid
-from datetime import datetime
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import TYPE_CHECKING, Callable
+
+from app.agent.review_commands import ReviewPolicy, parse_options, render
+from app.config.loader import review_enabled
 
 if TYPE_CHECKING:
     from app.agent.goals import GoalSpec
@@ -102,6 +105,69 @@ class LoopCommandHandler:
                 "  /goal show <id>      - 显示指定 goal"
             )
 
+    def _review_store(self):
+        from app.storage.review_store import ReviewStore
+        sid = self._current_session_id()
+        if not sid:
+            raise ValueError('当前无活跃 session。')
+        return ReviewStore(self.storage, sid, self.workspace_root)
+
+    def _run_review(self, mode, policy, goal=None, *, resume=None):
+        from app.agent.review_runner import ReviewRunner, new_review
+        if not review_enabled(write=mode != 'read'):
+            return '审查功能未启用，请检查 review.enabled 和 review.allow_fix。'
+        store = self._review_store()
+        if resume is None:
+            state = new_review(mode, policy, goal)
+            store.create(state)
+        else:
+            state = resume
+            if state['status'] not in ('running', 'cancelled'):
+                return '该审查已终止，不能恢复。'
+            state.update(status='running', reason='')
+        return self.run_loop_fn(ReviewRunner(store, self.get_session(), self.workspace_root, state))
+
+    def handle_review_command(self, line: str) -> str:
+        from app.agent.goals import GoalSpec, VerificationCheck
+        parts = line.strip().split(maxsplit=2)
+        try:
+            if parts == ['/review']:
+                return self._run_review('read', ReviewPolicy())
+            if parts[:2] == ['/review', 'show'] and len(parts) == 3:
+                state = self._review_store().load_report(parts[2])
+                return render(state) if state and state['review_id'] == parts[2] else '审查记录不存在。'
+            if parts[:2] == ['/review', 'fix']:
+                command, policy = parse_options(parts[2] if len(parts) > 2 else '')
+                goal = GoalSpec('fix-' + uuid.uuid4().hex[:12], '修复当前改动中的阻断问题',
+                                ['验证通过，复查无未解决阻断项'],
+                                [VerificationCheck(type='command', command=command)],
+                                session_id=self._current_session_id())
+                return self._run_review('fix', policy, goal)
+        except ValueError as exc:
+            return f'审查未启动: {exc}'
+        return '用法: /review | /review fix [选项] :: <验证命令> | /review show <review_id>'
+
+    def _review_loop(self, command, loop_id):
+        from app.storage.loop_store import list_loop_runs
+        if not self._current_session_id() or (loop_id and not loop_id.startswith('loop_')):
+            return None
+        if command == 'resume' and not loop_id:
+            return None  # Review runs require an explicit ID, especially after cancellation.
+        state = self._review_store().load_report(loop_id)
+        if not state or not state['loop_id']:
+            return None
+        if not loop_id:
+            runs = list_loop_runs(self.storage.conn, session_id=self._current_session_id())
+            # Legacy LoopRunner wrote local wall time, ReviewRunner wrote naive UTC.
+            review_start = datetime.fromisoformat(state['started_at'])
+            if review_start.tzinfo is None:
+                review_start = review_start.replace(tzinfo=timezone.utc)
+            if runs and datetime.fromisoformat(runs[0]['started_at']).timestamp() > review_start.timestamp():
+                return None
+        if command == 'resume':
+            return self._run_review(state['mode'], ReviewPolicy(**state['policy']), resume=state)
+        return render(state)
+
     def handle_loop_command(self, line: str) -> str | None:
         """处理 /loop 命令。
 
@@ -123,8 +189,21 @@ class LoopCommandHandler:
 
         subcommand = parts[1]
 
+        if subcommand in ('status', 'diff', 'evidence', 'resume'):
+            try:
+                report = self._review_loop(subcommand, parts[2] if len(parts) > 2 else None)
+            except ValueError as exc:
+                return f'审查不可用: {exc}'
+            if report is not None:
+                return report
         if subcommand == "start":
             goal_id = parts[2] if len(parts) > 2 else None
+            if goal_id and any(token.startswith('-') for token in goal_id.split()):
+                try:
+                    goal_id, policy = parse_options(goal_id, goal=True)
+                    return self._start_loop(goal_id, review_policy=policy)
+                except ValueError as exc:
+                    return f'审查未启动: {exc}'
             return self._start_loop(goal_id)
         elif subcommand == "status":
             return self._show_loop_status()
@@ -197,6 +276,7 @@ class LoopCommandHandler:
 
         goal = GoalSpec(
             goal_id=goal_id,
+            session_id=self._current_session_id(),
             objective=objective,
             success_criteria=[objective],  # 简化:目标本身就是成功标准
             verification_plan=checks,
@@ -229,7 +309,8 @@ class LoopCommandHandler:
             f"验证器: {len(goal_dict['verification_plan'])} 个"
         )
 
-    def _start_loop(self, goal_id: str | None, resume_run: dict | None = None) -> str:
+    def _start_loop(self, goal_id: str | None, resume_run: dict | None = None,
+                    review_policy: ReviewPolicy | None = None) -> str:
         """启动 loop。"""
         # 解析 goal
         if goal_id:
@@ -252,6 +333,10 @@ class LoopCommandHandler:
         session = self.get_session()
         if session is None:
             return "当前无活跃 session。"
+        if review_policy is not None:
+            if not goal.session_id or goal.session_id != self._current_session_id():
+                return 'Goal 不属于当前会话，请在本会话重新创建。'
+            return self._run_review('goal', review_policy, goal)
         orchestrator = session.ensure_orchestrator()
 
         # Verifier:workspace_root 在 LoopRunner 准备 worktree 后会被覆盖
@@ -311,8 +396,8 @@ class LoopCommandHandler:
     def _resolve_loop_id(self, loop_id: str | None) -> str | None:
         if loop_id:
             return loop_id
-        if self.current_loop:
-            return self.current_loop.loop_id
+        if not self._current_session_id():
+            return None
         from app.storage.loop_store import list_loop_runs
         rows = list_loop_runs(
             self.storage.conn,
@@ -390,18 +475,11 @@ class LoopCommandHandler:
         goal = _dict_to_goal(goal_dict)
         return self._start_loop(goal.goal_id, resume_run=run)
 
-        """显示 loop 状态。"""
-        if not self.current_loop:
-            return "当前无运行中的 Loop。"
-
-        loop = self.current_loop
-        lines = [
-            f"Loop: {loop.loop_id}",
-            f"Goal: {loop.goal.objective[:80]}",
-            f"状态: {loop.status}",
-            f"迭代: {loop.current_iteration} / {loop.goal.budgets.max_iterations}",
-            f"预算消耗: {loop.budget_used.tool_calls} 次工具调用",
-        ]
-        if loop.worktree:
-            lines.append(f"Worktree: {loop.worktree.path}")
-        return "\n".join(lines)
+    def _show_loop_status(self) -> str:
+        from app.storage.loop_store import load_loop_run
+        loop_id = self._resolve_loop_id(None)
+        run = load_loop_run(self.storage.conn, loop_id) if loop_id else None
+        if not run:
+            return '当前无运行中的 Loop。'
+        return (f"Loop: {loop_id}\nGoal: {run['goal_id']}\n状态: {run['status']}\n"
+                f"迭代: {run['current_iteration']}\n预算消耗: {run['budget_used']}")

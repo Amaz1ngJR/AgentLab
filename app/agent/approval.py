@@ -227,6 +227,7 @@ class InteractivePolicy:
         # 控制字符转成可读转义，避免预览内容本身触发终端控制序列。
         terminal_payload_key = {
             "terminal_open": "command",
+            "verifier_command": "command",
             "terminal_send": "input",
             "exec_command": "command",
             "write_stdin": "chars",
@@ -390,6 +391,7 @@ class InteractivePolicy:
             (is_workspace_shell and bool(shell_analysis and shell_analysis.reusable))
             or (
                 tool_name not in self._NON_PERSISTENT_ACTIONS
+                and not (tool_name == "verifier_command" and tool_input.get("purpose") == "review_verification")
                 and not tool_name.endswith("_outside_workspace")
                 and risk not in self._NON_PERSISTENT_RISKS
             )

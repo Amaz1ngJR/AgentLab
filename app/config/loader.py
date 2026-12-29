@@ -155,6 +155,13 @@ def _parse_collaboration(settings: object) -> CollaborationConfig:
         raise ValueError("collaboration 包含未知设置") from exc
 
 
+def review_enabled(*, write: bool = False) -> bool:
+    """单独读取运行开关，关闭写入无需重建模型客户端。"""
+    options = load_yaml(CONFIG_DIR / "models.yaml").get("review", {})
+    return (isinstance(options, dict) and options.get("enabled") is True
+            and (not write or options.get("allow_fix") is True))
+
+
 def load_config(profile_name: Optional[str] = None) -> LLMConfig:
     """合并 .env + profile，返回 LLMConfig。
 

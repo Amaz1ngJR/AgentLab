@@ -1317,6 +1317,8 @@ def _print_run_event(ev: RunEvent, panel_state: dict | None = None) -> None:
             _LIVE_INPUT.invalidate()
         _emit_progress_notice(f"上下文压缩跳过:{ev.text}", marker="⚠")
     # ── Loop Engineering 事件 ──
+    elif kind in run_events.REVIEW_EVENTS:
+        _emit_progress_notice(ev.text, marker="→")
     elif kind == run_events.LOOP_STARTED:
         p = ev.payload or {}
         print(f"  ✻ Loop 开始: {ev.text}", flush=True)
@@ -2613,6 +2615,7 @@ _SLASH_COMMANDS = {
     "/usage": "会话用量、工作区统计与额度（today / week / all / limits）",
     "/goal": "定义 Loop Engineering 目标",
     "/loop": "启动/查看/停止 Loop",
+    "/review": "只读审查当前改动 / 隔离修复 / 查看审查记录",
     "/collaboration": "查看协作消息和最终交付状态",
     "/readonly": "本轮只读，例如 /readonly 检查当前改动",
     "/model": "查看和切换模型配置",
@@ -2652,8 +2655,12 @@ _GOAL_SUBCOMMANDS = {
     "show": "显示当前或指定 goal",
 }
 # /loop 子命令 → 说明
+_REVIEW_SUBCOMMANDS = {"fix": "隔离修复 :: 验证命令", "show": "查看审查记录"}
 _LOOP_SUBCOMMANDS = {
-    "start": "启动 Loop",
+    "start": "启动 Loop，可选 --review",
+    "evidence": "查看验证及审查证据",
+    "diff": "查看交付差异",
+    "resume": "恢复 Loop",
     "status": "显示 Loop 状态",
     "stop": "停止 Loop (Ctrl-C)",
 }
@@ -2713,7 +2720,7 @@ class _SlashCompleter(Completer):
             if (len(parts) == 1 or (len(parts) == 2 and not text.endswith(" "))) and "history".startswith(prefix):
                 yield Completion("history", start_position=-len(prefix), display_meta="查看协作历史")
             return
-        if parts[0] not in ("/session", "/context", "/goal", "/loop", "/model", "/attachments", "/tools"):
+        if parts[0] not in ("/session", "/context", "/goal", "/loop", "/review", "/model", "/attachments", "/tools"):
             return  # 只有这几个有更深层补全
 
         # ── 第二级:/attachments 子命令 ──
@@ -2746,10 +2753,11 @@ class _SlashCompleter(Completer):
             return
 
         # ── 第二级:/loop 子命令 ──
-        if parts[0] == "/loop":
+        if parts[0] in ("/loop", "/review"):
             if len(parts) == 1 or (len(parts) == 2 and not text.endswith(" ")):
                 prefix = parts[1] if len(parts) == 2 else ""
-                for sub, desc in _LOOP_SUBCOMMANDS.items():
+                commands = _LOOP_SUBCOMMANDS if parts[0] == "/loop" else _REVIEW_SUBCOMMANDS
+                for sub, desc in commands.items():
                     if sub.startswith(prefix):
                         yield Completion(sub, start_position=-len(prefix), display_meta=desc)
             return
@@ -3616,9 +3624,9 @@ def _repl(router: RuntimeService) -> int:
                 continue
 
             # /goal 和 /loop 命令通过 RuntimeService 显式入口处理。
-            if line.startswith("/goal") or line.startswith("/loop"):
+            if line.startswith(("/goal", "/loop", "/review")):
                 live = None
-                if line.startswith(("/loop start", "/loop resume")) and sys.stdin.isatty() and sys.stdout.isatty():
+                if line.startswith(("/loop start", "/loop resume", "/review")) and sys.stdin.isatty() and sys.stdout.isatty():
                     live = LiveTurnInput(
                         pt_session, message=prompt_fragments, style=_PROMPT_STYLE,
                         prepare_input=prepare_steering,
@@ -3626,11 +3634,12 @@ def _repl(router: RuntimeService) -> int:
                 global _LIVE_INPUT
                 _LIVE_INPUT = live
                 try:
-                    out = (
-                        router.handle_goal_command(line)
-                        if line.startswith("/goal")
-                        else router.handle_loop_command(line)
-                    )
+                    if line.startswith("/review"):
+                        out = router.handle_review_command(line)
+                    elif line.startswith("/goal"):
+                        out = router.handle_goal_command(line)
+                    else:
+                        out = router.handle_loop_command(line)
                 except (Cancelled, KeyboardInterrupt):
                     out = "已中断。"
                 except Exception as exc:

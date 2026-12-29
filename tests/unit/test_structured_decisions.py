@@ -8,6 +8,7 @@ from app.agent.agent_delivery import _verify_delivery
 from app.agent.cancel import CancelToken
 from app.agent.delegation_policy import delegation_allowed
 from app.agent.executor import TaskOutcome
+from app.agent.repair_executor import _check_edit
 from app.agent.replanner import Replanner
 from app.agent.task_snapshot import begin, checkpoint, write_paths
 from app.agent.tasks import BLOCKED, PENDING, Task, TaskStore
@@ -147,6 +148,18 @@ def test_delivery_blocker_survives_roundtrip_without_reading_display_text():
     restored.reconcile_verified_deliveries({"a", "b"})
     assert restored.get("owner").status == PENDING
     assert "blocker" not in restored.get("owner").execution
+
+
+@pytest.mark.parametrize("text", ["from os import system as run", "import os as x\nx . system('cmd')",
+                                  "from pytest import main as run"])
+def test_repair_checks_imported_symbols(text):
+    with pytest.raises(ValueError, match="repair_forbidden_edit"):
+        _check_edit("calc.py", text, "a = 1")
+
+
+def test_repair_preserves_nonstandard_test_module():
+    with pytest.raises(ValueError, match="repair_existing_test"):
+        _check_edit("calc.py", "x = 1", "from unittest import TestCase as Base\nclass Checks(Base): pass")
 
 
 @pytest.mark.parametrize("fields", [{"read_only": "false"}, {"read_only": 0},

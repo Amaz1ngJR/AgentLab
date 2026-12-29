@@ -413,7 +413,9 @@ class Storage(CollaborationStore, RunTreeStore):
         区别于 archive_session(只置 archived=1 软隐藏)。memories 不动 ——
         长期记忆按设计跨 session 留存,不随单个 session 删除。
         """
+        from app.storage.review_store import delete_session_reviews
         with self._tx() as con:
+            delete_session_reviews(con, session_id)
             con.execute("DELETE FROM runtime_events WHERE thread_id=?", (session_id,))
             con.execute("DELETE FROM collaboration_findings WHERE session_id=?", (session_id,))
             for table in ("run_tree_nodes", "budget_leases", "budget_entries", "run_tree_heads"):

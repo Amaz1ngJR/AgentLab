@@ -28,14 +28,17 @@ def test_top_level_slash():
     c = _completer()
     assert set(_complete(c, "/")) == {
         "/paste-image", "/image", "/attachments", "/rtk", "/version", "/reset",
-        "/resume", "/session", "/context", "/goal", "/loop", "/model", "/tools", "/usage",
+        "/resume", "/session", "/context", "/goal", "/loop", "/review", "/model", "/tools", "/usage",
         "/collaboration", "/readonly",
     }
 
 
-def test_collaboration_subcommands():
+def test_review_subcommands():
     c = _completer()
     assert _complete(c, "/collaboration h") == ["history"]
+    assert set(_complete(c, "/review ")) == {"fix", "show"}
+    assert _complete(c, "/review f") == ["fix"]
+    assert {"diff", "resume", "evidence"} <= set(_complete(c, "/loop "))
 
 
 def test_top_level_prefix():

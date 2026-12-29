@@ -63,6 +63,13 @@ CONTEXT_COMPACTION_FAILED = "context_compaction_failed"
 # Loop Engineering 模式(§7.6)
 GOAL_DEFINED = "goal_defined"
 LOOP_STARTED = "loop_started"
+REVIEW_STARTED = "review_started"
+REVIEW_ROUND_COMPLETED = "review_round_completed"
+REPAIR_BATCH_STARTED = "repair_batch_started"
+REPAIR_BATCH_COMPLETED = "repair_batch_completed"
+REVIEW_STOPPED = "review_stopped"
+REVIEW_EVENTS = {REVIEW_STARTED, REVIEW_ROUND_COMPLETED, REPAIR_BATCH_STARTED,
+                 REPAIR_BATCH_COMPLETED, REVIEW_STOPPED}
 LOOP_ITERATION_STARTED = "loop_iteration_started"
 VERIFICATION_STARTED = "verification_started"
 VERIFICATION_COMPLETED = "verification_completed"

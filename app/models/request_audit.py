@@ -25,6 +25,17 @@ _group: ContextVar[RequestGroup | None] = ContextVar("model_request_group", defa
 _attempt: ContextVar[dict | None] = ContextVar("model_request_attempt", default=None)
 _purpose: ContextVar[str | None] = ContextVar("model_request_purpose", default=None)
 _agent_role: ContextVar[str] = ContextVar("model_request_agent_role", default="main")
+_review = ContextVar("review_request", default=None)
+
+
+@contextmanager
+def review_requests(before_attempt, **metadata):
+    """Charge provider retries at the same boundary as the request audit."""
+    token = _review.set((before_attempt, metadata))
+    try:
+        yield
+    finally:
+        _review.reset(token)
 
 
 @contextmanager
@@ -85,12 +96,17 @@ def request_group(on_retry, *, enabled, profile_name=None):
 
 
 def start_request():
+    review = _review.get()
+    if review:
+        review[0]()
     if _observer.get() is None:
         return None
     routed_group = _group.get()
     group = routed_group or RequestGroup()
     group.attempts += 1
     audit = {"call_id": group.call_id, "attempt": group.attempts, "agent_role": _agent_role.get()}
+    if review:
+        audit.update(review[1])
     if routed_group is not None:
         audit["profile_name"] = group.profile_name
     if purpose := _purpose.get():
