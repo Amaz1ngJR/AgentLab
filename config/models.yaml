@@ -20,6 +20,7 @@ models:
     capabilities: [chat, tools, vision]
     params:
       reasoning_effort: medium
+      service_tier: default #fast /default
 
   # ── 本地模型（Ollama）────────────────────────────────────────────────────────
   # base URL 放 .env 的 OLLAMA_BASE_URL，默认示例：http://127.0.0.1:11434/v1

@@ -29,7 +29,7 @@ def test_top_level_slash():
     assert set(_complete(c, "/")) == {
         "/paste-image", "/image", "/attachments", "/rtk", "/version", "/reset",
         "/resume", "/session", "/context", "/goal", "/loop", "/review", "/model", "/tools", "/usage",
-        "/collaboration", "/readonly",
+        "/collaboration", "/readonly", "/diagram",
     }
 
 

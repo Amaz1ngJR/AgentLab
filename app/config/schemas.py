@@ -152,3 +152,4 @@ class LLMConfig:
     auto_compact_token_limit: int | None = None
     disabled_capabilities: list[str] = field(default_factory=list)
     collaboration: CollaborationConfig = field(default_factory=CollaborationConfig)
+    service_tier: Optional[str] = None

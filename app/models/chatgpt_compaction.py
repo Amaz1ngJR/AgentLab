@@ -133,6 +133,8 @@ def _compact_once(adapter, messages, *, system, cancel, timeout, dedicated):
     if not items:
         raise NativeCompactionError("没有可发送给原生压缩的历史")
     params = {"model": adapter.model, "input": items}
+    if adapter._cfg.service_tier is not None:
+        params["service_tier"] = adapter._cfg.service_tier
     if system:
         params["instructions"] = system
     if timeout is not None:

@@ -396,6 +396,8 @@ class ChatGPTAdapter:
             params["instructions"] = system
         if effort:
             params["reasoning"] = {"effort": effort}
+        if self._cfg.service_tier is not None:
+            params["service_tier"] = self._cfg.service_tier
         if stable:
             bindings = tool_bindings(messages, tools)
             compacted = any(item.get("type") == "compaction" for item in params["input"])
@@ -609,6 +611,8 @@ class ChatGPTAdapter:
                 emit_request_event("model.request.finished", {
                     **audit, "provider": self.provider, "model": self.model,
                     "actual_model": getattr(final, "model", None),
+                    "service_tier": params.get("service_tier"),
+                    "actual_service_tier": getattr(final, "service_tier", None),
                     "reasoning_effort": reasoning_effort_override or self._cfg.reasoning_effort,
                     "request_id": request_id, "response_id": response_id,
                     "http_status": http_status,

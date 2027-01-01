@@ -17,7 +17,6 @@ import argparse
 import os
 import platform
 import re
-import shutil
 import sys
 import threading
 import time
@@ -76,17 +75,9 @@ from app.tools.rtk_builtin import BuiltinRTK, format_status as format_rtk_status
 from app.tools.registry import ToolRegistry
 from app.util import markdown as md
 from app.util.redact import format_exception, format_traceback
+from app.util.terminal import terminal_columns as _term_width
 from app.util.text import strip_ansi as _strip_ansi, wrap_styled
 from app.version import __version__, version_text
-
-
-def _term_width(default: int = 80) -> int:
-    try:
-        cols = shutil.get_terminal_size((default, 24)).columns
-    except (OSError, ValueError):
-        return default
-    # 某些 PTY (例如 script 命令) 会返回 0,需要兜底为合理默认
-    return cols if cols > 0 else default
 
 
 def _wrapped_line_rows(line: str, term_width: int) -> int:
@@ -205,6 +196,11 @@ def _colorize(text: str, ansi: str, *, stream=None) -> str:
     return f"{ansi}{text}{_ANSI_RESET}" if _supports_color(stream) else text
 
 
+def _remember_diagram(source, layout):
+    if _LIVE_INPUT is not None:
+        _LIVE_INPUT.composer.remember_diagram(source, layout)
+
+
 def _model_text(text: str, *, stream=None) -> str:
     """把模型输出按 markdown 渲染成终端文本（正文白色，代码块 VS Code Dark+）。
 
@@ -213,7 +209,7 @@ def _model_text(text: str, *, stream=None) -> str:
     """
     if not _supports_color(stream):
         return text
-    return md.render(text, width_fn=_term_width)
+    return md.render(text, width_fn=_term_width, on_diagram=_remember_diagram)
 
 
 def _thinking_text(text: str, *, stream=None) -> str:
@@ -430,7 +426,7 @@ class _Spinner:
         self._pending_chars = 0
         # 流式 markdown 渲染器：跨 delta 保留代码块/表格/半截行的状态
         self._md = md.MarkdownRenderer(
-            color=_supports_color(), width_fn=_term_width,
+            color=_supports_color(), width_fn=_term_width, on_diagram=_remember_diagram,
         )
 
     def __enter__(self) -> "_Spinner":
@@ -576,7 +572,7 @@ class _Spinner:
         with self._lock:
             self._pending_stream.clear()
             self._pending_chars = 0
-            self._md = md.MarkdownRenderer(color=_supports_color(), width_fn=_term_width)
+            self._md = md.MarkdownRenderer(color=_supports_color(), width_fn=_term_width, on_diagram=_remember_diagram)
             self._erase_footer()
             self._close_partial_line()
             self._draw_footer()
@@ -2617,6 +2613,7 @@ _SLASH_COMMANDS = {
     "/loop": "启动/查看/停止 Loop",
     "/review": "只读审查当前改动 / 隔离修复 / 查看审查记录",
     "/collaboration": "查看协作消息和最终交付状态",
+    "/diagram": "查看最近回复中的 Mermaid 图，随窗口大小重绘",
     "/readonly": "本轮只读，例如 /readonly 检查当前改动",
     "/model": "查看和切换模型配置",
     "/tools": "列出可用工具、MCP server 与 Skill",
@@ -3451,6 +3448,8 @@ def _repl(router: RuntimeService) -> int:
             if not line:
                 # Ctrl+V 粘贴图片会插入可见占位符，因此这里不会误丢图片。
                 continue
+            if composer is not None:
+                composer.clear_diagram()
             if line in ("exit", "quit"):
                 return 0
             if line == "/version":
@@ -3547,6 +3546,12 @@ def _repl(router: RuntimeService) -> int:
             session = router.current
             if session is None:
                 print("当前无活跃 session。用 /session new 创建。")
+                continue
+
+            if line.split(maxsplit=1)[0] == "/diagram":
+                from app.util.diagram_view import show_diagrams
+                show_diagrams(session.messages, line[len("/diagram"):].strip(),
+                              pt_session.app if composer is not None else None)
                 continue
 
             direct_images: list[ImageAttachment] = []

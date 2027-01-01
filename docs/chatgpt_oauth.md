@@ -6,8 +6,14 @@
 ## ChatGPT OAuth 接入指南
 
 AgentLab 使用自己的 ChatGPT OAuth 注册访问 Responses API。`codex` profile
-配置为 `gpt-6.2-sol`，推理强度为 `medium`。任务编排、工具执行、记忆、审批和本地会话由 AgentLab 管理。
+配置为 `gpt-6.3-astra`，推理强度为 `medium`。任务编排、工具执行、记忆、审批和本地会话由 AgentLab 管理。
 该入口不会调用 Codex CLI，也不会读取 `~/.codex/auth.json`。
+
+`config/models.yaml` 中的 `models.codex.params.service_tier: fast` 让对话和原生上下文压缩
+请求使用 Fast 模式，可能消耗更多[账号额度](https://learn.chatgpt.com/docs/pricing?codex-pricing-speed=fast)。
+改为 `default` 可请求标准速度，删除该项则不指定档位。重启 AgentLab 后生效。
+对话的 `model.request.finished` 事件中，`service_tier` 是请求档位，
+`actual_service_tier` 是服务端返回的实际档位，未返回时为空。
 
 ### 使用
 

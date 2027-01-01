@@ -165,6 +165,52 @@ def test_codex_profile_prefers_websocket_unless_disabled(monkeypatch):
     assert load_config("codex").chatgpt_websocket is False
 
 
+@pytest.mark.parametrize("websocket", [True, False])
+def test_codex_requests_fast_and_records_actual_tier(monkeypatch, tmp_path, websocket):
+    from app.config.loader import load_config
+    from app.models.request_audit import observe_model_requests
+
+    monkeypatch.setattr("app.config.loader.load_dotenv", lambda *args, **kwargs: None)
+    monkeypatch.setenv("CHATGPT_AUTH_DIR", str(tmp_path))
+    monkeypatch.delenv("LLM_REASONING_EFFORT", raising=False)
+    cfg = load_config("codex")
+    cfg.chatgpt_websocket = websocket
+    adapter = ChatGPTAdapter(cfg)
+    adapter.bind_conversation()
+    reply = complete([item(type="message", role="assistant", content=[{"type": "output_text", "text": "ok"}])])
+    reply.response.service_tier = "default"
+    client = set_events(adapter, monkeypatch, [reply])
+    socket = client.responses.connect.return_value.__enter__.return_value
+    socket.recv.return_value = reply
+    events = []
+    with observe_model_requests(lambda kind, payload: events.append(payload)):
+        assert adapter.create_message([{"role": "user", "content": "hi"}]).text == "ok"
+    sent = json.loads(socket.send_raw.call_args.args[0]) if websocket else client.responses.create.call_args.kwargs
+    assert sent["service_tier"] == "fast"
+    assert sent["reasoning"] == {"effort": "medium"}
+    assert events[0]["service_tier"] == "fast"
+    assert events[0]["actual_service_tier"] == "default"
+    adapter.close()
+
+
+def test_service_tier_config_is_optional_and_validated(monkeypatch):
+    from app.config.loader import load_config
+
+    monkeypatch.setattr("app.config.loader.load_dotenv", lambda *args, **kwargs: None)
+    params = {}
+    monkeypatch.setattr("app.config.loader.load_yaml", lambda path: {"models": {
+        "test": {"provider": "openai_chatgpt", "params": params},
+        "other": {"provider": "openai", "params": params},
+    }})
+    assert load_config("test").service_tier is None
+    params["service_tier"] = "default"
+    assert load_config("test").service_tier == "default"
+    assert load_config("other").service_tier is None
+    params["service_tier"] = "typo"
+    with pytest.raises(ValueError, match="service_tier"):
+        load_config("test")
+
+
 def test_auto_compaction_threshold_applies_only_to_oauth_profiles(monkeypatch, tmp_path):
     from app.agent.context_budget import ContextBudget
     from app.config.loader import load_config
@@ -992,6 +1038,7 @@ def test_request_constraints_and_history_namespace(adapter):
                 {"type": "function_call", "call_id": "c1", "name": "echo", "arguments": "{}", "namespace": "agentlab"},
                 {"type": "function_call_output", "call_id": "c1", "output": "approved result"}]
     params = adapter._params(messages, TOOLS, "instructions", "high")
+    assert "service_tier" not in params
     assert params["store"] is False and params["stream"] is True
     assert not {"temperature", "top_p", "max_output_tokens", "previous_response_id"} & params.keys()
     assert params["input"][0]["role"] == "developer"

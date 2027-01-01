@@ -98,6 +98,18 @@ def test_invalid_batch_is_rejected_before_any_approval_or_write(run, response):
     assert (run["root"] / "calc.py").read_text() == "answer = 41\n"
 
 
+@pytest.mark.parametrize("original, proposed", [("\r\n", "\n"), ("\n", "\r\n")])
+def test_line_ending_only_change_is_rejected_before_approval(run, original, proposed):
+    path = run["root"] / "calc.py"
+    source = ("answer = 41" + original).encode()
+    path.write_bytes(source)
+    run["ask"].return_value = edits(("calc.py", "answer = 41" + proposed))
+    with pytest.raises(ValueError, match="^repair_no_change$"):
+        execute(**run)
+    run["session"].approval.request.assert_not_called()
+    assert path.read_bytes() == source
+
+
 @pytest.mark.parametrize("mode", ["fix", "goal", "develop"])
 def test_existing_tests_are_immutable(run, mode):
     run["batch"]["mode"] = mode

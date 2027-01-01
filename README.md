@@ -266,6 +266,7 @@ agentlab -w . --session <会话ID>      # 打开指定会话，替换整个占�
 | 归档当前会话，保留历史记录 | `/session archive` |
 | 永久删除指定会话及其消息 | `/session delete <会话ID>` |
 | 查看可用角色、用指定角色新建会话 | `/session agents`、`/session new <角色ID>` |
+| 查看最近一条含 Mermaid 图的回复 | `/diagram` 打开最后一张，`/diagram 2` 打开第二张。用 ← → 切图，↑ ↓ 滚动，Esc 退出。窗口缩放时自动重绘。 |
 | 继续未完成的任务 | `/resume [补充说明]` |
 | 从文件或剪贴板添加图片 | `/image <路径>`、`/paste-image` |
 | 查看或清空待发送的图片 | `/attachments`、`/attachments clear` |

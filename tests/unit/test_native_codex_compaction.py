@@ -73,7 +73,7 @@ def test_oauth_capabilities_are_independent_scoped_and_expire(monkeypatch, tmp_p
     monkeypatch.setenv("CHATGPT_AUTH_DIR", str(tmp_path / "auth"))
     adapter = ChatGPTAdapter(LLMConfig(
         provider="openai_chatgpt", model="test", profile_name="codex", base_url="", api_key="", auth_token="",
-        temperature=0.2, top_p=1, context_size=32_000, timeout_seconds=15, stream=True,
+        temperature=0.2, top_p=1, context_size=32_000, timeout_seconds=15, stream=True, service_tier="fast",
     ))
     router = ModelRouter(adapter)
     clock = Mock(return_value=100)
@@ -85,6 +85,11 @@ def test_oauth_capabilities_are_independent_scoped_and_expire(monkeypatch, tmp_p
     def handle(request):
         name = request.url.path.split("/")[-1]
         paths.append(name)
+        body = json.loads(request.content)
+        if name == "input_tokens":
+            assert "service_tier" not in body
+        else:
+            assert body["service_tier"] == "fast"
         if name == "responses":
             event = {"type": "response.completed", "response": {"status": "completed", "output": [opaque]}}
             return httpx.Response(200, headers={"content-type": "text/event-stream"},

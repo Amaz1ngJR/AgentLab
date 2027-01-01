@@ -228,7 +228,13 @@ def load_config(profile_name: Optional[str] = None) -> LLMConfig:
             )
 
     auto_compact_limit = None
+    service_tier = None
     if profile.provider == "openai_chatgpt":
+        service_tier = params.get("service_tier")
+        if service_tier is not None:
+            service_tier = str(service_tier).strip().lower()
+            if service_tier not in {"auto", "default", "fast", "priority"}:
+                raise ValueError("service_tier 必须是 auto、default、fast 或 priority")
         value = _env("LLM_AUTO_COMPACT_TOKEN_LIMIT") or params.get("auto_compact_token_limit")
         if value is not None:
             auto_compact_limit = int(value)
@@ -264,6 +270,7 @@ def load_config(profile_name: Optional[str] = None) -> LLMConfig:
         max_tokens=max_tokens,
         enable_thinking=enable_thinking,
         reasoning_effort=reasoning_effort,
+        service_tier=service_tier,
         prompt_cache_enabled=prompt_cache_enabled,
         prompt_cache_ttl=prompt_cache_ttl,
         profile_name=active_profile,

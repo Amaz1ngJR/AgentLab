@@ -254,7 +254,7 @@ def _check_imports(tree: ast.Module) -> None:
 
 def _check_edit(path: str, text: str, old: str | None) -> None:
     _screen(text)
-    if not text.strip() or text == old:
+    if not text.strip() or (old is not None and text.replace("\r\n", "\n") == old.replace("\r\n", "\n")):
         raise ValueError("repair_no_change")
     if _BYPASS.search(text):
         raise ValueError("repair_forbidden_edit")

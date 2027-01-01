@@ -1,6 +1,7 @@
 """A bottom composer using native terminal output, selection and scrollback."""
 from contextlib import contextmanager
 from dataclasses import dataclass, replace
+import asyncio
 import sys
 import threading
 import time
@@ -13,6 +14,7 @@ from prompt_toolkit.patch_stdout import StdoutProxy
 from prompt_toolkit.application.current import set_app
 from prompt_toolkit.application import run_in_terminal
 from app.util.progress_format import SPINNER_FRAMES, format_duration
+from app.util.terminal import terminal_columns, usable_columns, watch_diagram_width
 from app.util.text import display_width, truncate_to_width, wrap_display_line
 
 
@@ -118,6 +120,47 @@ class ComposerLayout:
         prompt.app.renderer.full_screen = False
         prompt.app.min_redraw_interval = .05
         self.navigation_bindings = KeyBindings()
+        self._diagram = None
+        self._resize_task = None
+        watch_diagram_width(prompt.app, lambda: self._diagram is not None and not self.running)
+        prompt.app.after_render += self._check_diagram_width
+
+    def remember_diagram(self, source, layout):
+        # A terminal cannot edit its scrollback. Retain only the latest diagram
+        # with a useful wider representation, scoped to the current prompt.
+        self._diagram = (source, layout.upgrade_at) if layout and layout.upgrade_at else None
+
+    def clear_diagram(self):
+        self._diagram = None
+
+    def _check_diagram_width(self, app):
+        pending = self._diagram
+        if (not pending or self.running or self.suspended or not app.is_running or app.is_done
+                or (self._resize_task and not self._resize_task.done())):
+            return
+        if usable_columns(terminal_columns(output=app.output)) >= pending[1]:
+            self._resize_task = app.create_background_task(self._upgrade_diagram(app, pending))
+
+    async def _upgrade_diagram(self, app, pending):
+        from app.util.markdown import mermaid_layout
+        # Wait for the user to finish dragging. Never erase text above the prompt.
+        while self._diagram is pending and not self.running and not self.suspended:
+            columns = terminal_columns(output=app.output)
+            width = usable_columns(columns)
+            if width < pending[1]:
+                return
+            await asyncio.sleep(.35)
+            if terminal_columns(output=app.output) != columns:
+                continue
+            layout = await asyncio.to_thread(mermaid_layout, pending[0], width)
+            if self._diagram is not pending or self.running or self.suspended or app.is_done:
+                return
+            if terminal_columns(output=app.output) != columns:
+                continue
+            self.remember_diagram(pending[0], layout)
+            if layout and layout.text:
+                self.append_output(f"\nMermaid · {columns} 列\n{layout.text}\n")
+            return
 
     def reset_subagents(self):
         with self._lock:

@@ -24,7 +24,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [macos-latest, windows-latest]
+        os: [macos-26-intel, macos-26, windows-latest]
     env:
       PYTHONUTF8: "1"
     steps:
@@ -36,6 +36,8 @@ jobs:
       - name: Verify permissions, delegation, test receipts and isolated repairs
         run: >-
           python -m pytest -q -ra --strict-markers --junitxml=agent-acceptance.xml
+          tests/unit/test_markdown.py
+          tests/unit/test_diagram_view.py
           tests/unit/test_structured_decisions.py
           tests/unit/test_cancel.py
           tests/unit/test_plan_patch.py

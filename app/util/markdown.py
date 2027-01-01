@@ -13,7 +13,9 @@ from __future__ import annotations
 
 import os
 import re
+from dataclasses import dataclass
 
+from app.util.terminal import usable_columns
 from app.util.text import display_width, wrap_styled
 
 RESET = "\033[0m"
@@ -186,8 +188,6 @@ def _vertical_flowchart(source: str, width: int, base: str) -> str | None:
     """按节点列出出边，用稳定编号表示汇合、回环以及同名节点。"""
     from termaid import parse
 
-    if not re.match(r"^\s*(?:flowchart|graph)\b", source, re.I):
-        return None
     graph = parse(source)
     numbers = {key: i for i, key in enumerate(graph.node_order, 1)}
     outgoing = {key: [] for key in numbers}
@@ -226,30 +226,113 @@ def _vertical_flowchart(source: str, width: int, base: str) -> str | None:
     return "\n".join(rows) or None
 
 
-def _mermaid_diagram(source: str, width: int, base: str) -> str | None:
-    """Fit a complete diagram to the terminal without wrapping its connectors."""
+def _sequence_timeline(source: str, width: int, base: str) -> str | None:
+    """Use the same typed events as termaid, preserving branches in source order."""
+    from termaid.model.sequence import (ActivateEvent, AutonumberEvent, Block, CreateEvent,
+                                        DestroyEvent, Message, Note)
+    from termaid.parser.sequence import parse_sequence_diagram
+
+    diagram = parse_sequence_diagram(source)
+    if diagram.warnings or not diagram.events:
+        return None
+    names = {p.id: p.label or p.id for p in diagram.participants}
+    rows = []
+
+    def add(depth, marker, text):
+        indent = " " * min(2 * depth, width // 4)
+        prefix = indent + marker
+        label = " ".join(text.split())
+        label = "".join(c for c in label if c.isprintable())
+        parts = wrap_styled(label, width - display_width(prefix))
+        rows.append(f"{BLUE}{prefix}{RESET}{base}{parts[0]}{RESET}")
+        rows.extend(" " * display_width(prefix) + base + part + RESET for part in parts[1:])
+
+    number, step, numbered = 1, 1, False
+
+    def walk(events, depth):
+        nonlocal number, step, numbered
+        for event in events:
+            if isinstance(event, AutonumberEvent):
+                numbered = event.visible
+                if event.start is not None:
+                    number = event.start
+                if event.step is not None:
+                    step = event.step
+            elif isinstance(event, Message):
+                arrow = {"cross": "×", "open": "▷", "async": "↗",
+                         "bidirectional": "↔"}.get(event.arrow_type, "▶")
+                line = "┄┄" if event.line_type == "dotted" else "──"
+                title = f"{names[event.source]} {line}{arrow} {names[event.target]}"
+                add(depth, "• ", (f"{number}. " if numbered else "") + title)
+                if event.label:
+                    add(depth, "  ", event.label)
+                number += step
+            elif isinstance(event, Block):
+                add(depth, "┌ ", f"{event.kind} {event.label}")
+                walk(event.events, depth + 1)
+                for section in event.sections:
+                    kind = {"par": "and", "critical": "option"}.get(event.kind, "else")
+                    add(depth, "├ ", f"{kind} {section.label}")
+                    walk(section.events, depth + 1)
+                add(depth, "└ ", "end")
+            elif isinstance(event, Note):
+                label = ", ".join(names[p] for p in event.participants)
+                add(depth, "· ", f"注 {label}  {event.text}")
+            elif isinstance(event, (ActivateEvent, CreateEvent, DestroyEvent)):
+                if isinstance(event, ActivateEvent):
+                    verb = "激活" if event.active else "结束激活"
+                else:
+                    verb = "创建" if isinstance(event, CreateEvent) else "销毁"
+                add(depth, "· ", f"{verb} {names[event.participant]}")
+            else:
+                raise ValueError("unknown sequence event")
+
+    if diagram.title:
+        add(0, "", diagram.title)
+    for box in diagram.boxes:
+        add(0, "", f"{box.title}  " + ", ".join(names[p] for p in box.participants))
+    walk(diagram.events, 0)
+    return "\n".join(rows) or None
+
+
+def _vertical_diagram(source: str, width: int, base: str) -> str | None:
+    # termaid 0.16 exposes only the rendered lines publicly. Use the same
+    # parser input as render_styled, including directive and YAML handling.
+    from termaid import _source_text
+
+    _, text = _source_text(source, partial=False)
+    if not text:
+        return None
+    keyword = text.split(maxsplit=1)[0].rstrip(":;").partition("-")[0]
+    if keyword == "sequenceDiagram":
+        return _sequence_timeline(text, width, base)
+    if keyword.lower() in {"flowchart", "graph"}:
+        return _vertical_flowchart(text, width, base)
+    return None
+
+
+@dataclass(frozen=True)
+class DiagramLayout:
+    text: str
+    # Next useful width, in display cells excluding the terminal's last column.
+    upgrade_at: int | None = None
+
+
+def mermaid_layout(source: str, width: int, base: str = WHITE) -> DiagramLayout | None:
+    """Measure the renderer's actual output. Only emit layouts that fit."""
     if not source.strip() or len(source) > 32_768 or source.count("\n") > 300:
         return None
     try:
         from termaid import render_styled
 
-        colors = {"node": CYAN, "edge": BLUE, "arrow": BOLD + CYAN, "edge_label": CYAN}
-        # 输出锁内最多布局三次，按紧凑布局的实际超宽比例再收窄标签。
-        label_width = None
-        for attempt in range(3):
-            padding, gap = (0, 1) if attempt else (2, 2)
-            lines = render_styled(source, padding_x=padding, gap=gap,
-                                  max_label_width=label_width)["lines"]
-            if not lines:
-                return None
+        def measure(label=None, *, compact=True):
+            lines = render_styled(source, padding_x=0 if compact else 2, gap=1 if compact else 2,
+                                  max_label_width=label)["lines"]
             required = max(sum(display_width(part["text"]) for part in line) for line in lines)
-            if required > width:
-                narrower = max(6, width // 4 if label_width is None
-                               else label_width * width // required)
-                if narrower == label_width:
-                    break
-                label_width = narrower
-                continue
+            return required, lines
+
+        def styled(lines, upgrade_at=None):
+            colors = {"node": CYAN, "edge": BLUE, "arrow": BOLD + CYAN, "edge_label": CYAN}
             rows = []
             for line in lines:
                 chunks = []
@@ -259,13 +342,41 @@ def _mermaid_diagram(source: str, width: int, base: str) -> str | None:
                         text = colors.get(part["style"], base) + text + RESET
                     chunks.append(text)
                 rows.append("".join(chunks))
-            return "\n".join(rows)
+            return DiagramLayout("\n".join(rows), upgrade_at)
+
+        natural, lines = measure(compact=False)
+        if natural <= width:
+            return styled(lines)
+        compact, lines = measure()
+        if compact <= width:
+            return styled(lines)
+        minimum, best = measure(6)
+        if minimum <= width:
+            # Keep a known fit even if layout widths are not strictly monotone.
+            low, high = 6, min(64, width)
+            for _ in range(6):
+                if low >= high:
+                    break
+                mid = (low + high + 1) // 2
+                size, lines = measure(mid)
+                if size <= width:
+                    low, best = mid, lines
+                else:
+                    high = mid - 1
+            return styled(best, min(natural, compact))
         if width >= 12:
-            return _vertical_flowchart(source, width, base)
+            text = _vertical_diagram(source, width, base)
+            if text:
+                return DiagramLayout(text, min(natural, compact, minimum))
+        return DiagramLayout("", max(12, min(natural, compact, minimum)))
     except Exception:
-        # A missing dependency or malformed diagram must not interrupt a turn.
+        # An unsupported diagram or missing dependency must not interrupt a turn.
         return None
-    return None
+
+
+def _mermaid_diagram(source: str, width: int, base: str) -> str | None:
+    layout = mermaid_layout(source, width, base)
+    return (layout.text or None) if layout else None
 
 
 class MarkdownRenderer:
@@ -280,7 +391,8 @@ class MarkdownRenderer:
     CODE_BAR = "  "
     QUOTE_BAR = "▌ "
 
-    def __init__(self, *, color: bool = True, width_fn=None, base: str = WHITE):
+    def __init__(self, *, color: bool = True, width_fn=None, base: str = WHITE, on_diagram=None):
+        self._on_diagram = on_diagram
         self._color = color
         self._width_fn = width_fn or (lambda: 80)
         self._base = base
@@ -418,9 +530,11 @@ class MarkdownRenderer:
         self._mermaid = None
         source = "\n".join(lines)
         if complete:
-            diagram = _mermaid_diagram(source, self._width_fn() - 1, self._base)
-            if diagram:
-                return diagram
+            layout = mermaid_layout(source, usable_columns(self._width_fn()), self._base)
+            if self._on_diagram:
+                self._on_diagram(source, layout)
+            if layout and layout.text:
+                return layout.text
         return "\n".join([f"{self._base}mermaid{RESET}", *(self.CODE_BAR + line for line in lines)])
 
     def _code_line(self, line: str) -> str:
@@ -518,7 +632,7 @@ class MarkdownRenderer:
         return text
 
 
-def render(text: str, *, color: bool = True, width_fn=None, base: str = WHITE) -> str:
+def render(text: str, *, color: bool = True, width_fn=None, base: str = WHITE, on_diagram=None) -> str:
     """一次性渲染整段 markdown（非流式路径）。与流式共用同一套实现。"""
-    renderer = MarkdownRenderer(color=color, width_fn=width_fn, base=base)
+    renderer = MarkdownRenderer(color=color, width_fn=width_fn, base=base, on_diagram=on_diagram)
     return renderer.feed(text) + renderer.flush()
